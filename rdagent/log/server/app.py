@@ -20,6 +20,7 @@ from flask import Flask, jsonify, request, send_file, send_from_directory
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
 
+from rdagent.core.region_config import benchmark_catalog_path, read_benchmark_instruments
 from rdagent.log.server.qlib_script_api import api as qlib_script_api
 from rdagent.log.storage import FileStorage
 from rdagent.log.ui.conf import UI_SETTING
@@ -1101,6 +1102,13 @@ class QlibDataProvider:
         rows, _ = self.instrument_snapshot(market)
         return rows
 
+    def _instrument_path(self, market: str) -> Path:
+        if market == "indices" and self.region == "cn":
+            catalog = benchmark_catalog_path(self.symbols_path, self.region)
+            if catalog.is_file():
+                return catalog
+        return Path(self.provider_uri) / "instruments" / f"{market}.txt"
+
     def instrument_snapshot(self, market: str) -> tuple[list[dict], str]:
         """Resolve membership against the pool's coverage, not the price calendar.
 
@@ -1109,7 +1117,10 @@ class QlibDataProvider:
         removal date. Keep only intervals covering that snapshot and de-duplicate
         symbols with multiple intervals. Never include future membership.
         """
-        inst_path = Path(self.provider_uri) / "instruments" / f"{market}.txt"
+        inst_path = self._instrument_path(market)
+        if inst_path.suffix == ".csv":
+            # The benchmark catalog lists the indices themselves and has no snapshot date.
+            return read_benchmark_instruments(inst_path), ""
         if not inst_path.is_file():
             return [], ""
         _, last_date = self.data_range
@@ -1222,7 +1233,7 @@ class QlibDataProvider:
 
         root = Path(self.provider_uri)
         key = (market, date, adjustment, revision(root / "calendars/day.txt"),
-               revision(root / "instruments" / f"{market}.txt"))
+               revision(self._instrument_path(market)))
 
         def compute():
             rows = self.market_snapshot(market, date, screening=True)
@@ -1593,12 +1604,15 @@ def get_regions():
 
 @app.route("/api/markets", methods=["GET"])
 def get_markets():
-    """Return cached market list for a region (scanned from instruments dir at startup)."""
-    from rdagent.core.region_config import get_cached_markets
+    """List Qlib markets and optionally the explorer's catalog of A-share indices."""
+    from rdagent.core.region_config import get_cached_markets, get_explorer_markets
 
     region = request.args.get("region")
     if not region:
         return jsonify({"error": "region query param required"}), 400
+    if region == "cn" and request.args.get("include_indices") == "1":
+        markets, labels = get_explorer_markets(region)
+        return jsonify({"region": region, "markets": markets, "labels": labels}), 200
     return jsonify({"region": region, "markets": get_cached_markets(region)}), 200
 
 

@@ -122,6 +122,77 @@ class InstrumentSnapshotTests(unittest.TestCase):
         self.assertEqual(response.get_json()["constituents_date"], "2026-10-23")
         self.assertEqual(len(response.get_json()["instruments"]), 1)
 
+    def test_index_catalog_and_constituent_pool_are_distinct(self):
+        self.provider.region = "cn"
+        self.provider.symbols_path = str(self.root)
+        (self.root / "cn_benchmarks.csv").write_text(
+            "symbol,name,listing_date\n"
+            "000001.SH,上证综指,1990-12-19\n"
+            "932000.CSI,中证2000,\n"
+            "000001.SH,上证综指,1990-12-19\n"
+        )
+        self.write_pool(["000001.SZ\t1991-04-03\t2026-10-26"], "csi300")
+        with patch.object(server, "_get_provider", return_value=self.provider):
+            client = server.app.test_client()
+            indices = client.get("/api/instruments/cn?market=indices").get_json()["instruments"]
+            stocks = client.get("/api/instruments/cn?market=csi300").get_json()["instruments"]
+        self.assertEqual([(r["symbol"], r["name"]) for r in indices], [
+            ("000001.SH", "上证综指"), ("932000.CSI", "中证2000"),
+        ])
+        self.assertEqual([r["listing_date"] for r in indices], ["1990-12-19", ""])
+        self.assertEqual([(r["symbol"], r["name"]) for r in stocks], [("000001.SZ", "测试股票")])
+
+    def test_explorer_offers_indices_when_the_cn_catalog_has_members(self):
+        symbols_file = self.root / "cn_symbols.csv"
+        symbols_file.touch()
+        config = SimpleNamespace(symbols_path=str(symbols_file), qlib_data_path=str(self.root))
+        client = server.app.test_client()
+        with patch("rdagent.core.region_config.get_region_config", return_value=config), patch(
+            "rdagent.core.region_config.get_cached_markets", side_effect=lambda region: ["all", "csi300"],
+        ):
+            url = "/api/markets?region=cn&include_indices=1"
+            self.assertNotIn("indices", client.get(url).get_json()["markets"])
+            (self.root / "cn_benchmarks.csv").touch()
+            self.assertEqual(client.get(url).get_json()["labels"], {})
+            self.assertNotIn("indices", client.get(url).get_json()["markets"])
+            (self.root / "cn_benchmarks.csv").write_text("symbol,name\n000300.SH,沪深300\n")
+            self.assertIn("indices", client.get(url).get_json()["markets"])
+            self.assertEqual(client.get(url).get_json()["labels"], {})
+            self.assertNotIn("indices", client.get("/api/markets?region=cn").get_json()["markets"])
+            self.assertNotIn("indices", client.get("/api/markets?region=us&include_indices=1").get_json()["markets"])
+
+    def test_explorer_pool_names_track_the_index_list_and_new_pool_files(self):
+        self.provider.region = "cn"
+        self.provider.symbols_path = str(self.root)
+        config = SimpleNamespace(symbols_path=str(self.root), qlib_data_path=str(self.root))
+        catalog = self.root / "cn_benchmarks.csv"
+        initial = ("symbol,name,listing_date,pool\n"
+                   "000955.CSI,中证国企,2009-06-30,csi_state_owned\n"
+                   "000926.CSI,中证央企,,csi_soe\n"
+                   "000824.CSI,国企红利,,csi_state_owned_dividend\n"
+                   ",无代码,,unmapped\n")
+        catalog.write_text(initial, encoding="utf-8")
+        self.write_pool(["600000.SH"], "all")
+        self.write_pool(["600000.SH"], "csi_soe")
+        self.write_pool(["600000.SH"], "unmapped")
+        url = "/api/markets?region=cn&include_indices=1"
+        client = server.app.test_client()
+        with patch("rdagent.core.region_config.get_region_config", return_value=config), patch(
+            "rdagent.core.region_config.get_cached_markets", return_value=["all", "csi_soe"],
+        ), patch.object(server, "_get_provider", return_value=self.provider):
+            self.assertEqual(client.get(url).get_json()["labels"], {"csi_soe": "中证央企"})
+            self.write_pool(["600000.SH"], "csi_state_owned")
+            catalog.write_text(initial.replace("中证国企", "国企指数新名称"), encoding="utf-8")
+            options = client.get(url).get_json()
+            names = client.get("/api/instruments/cn?market=indices").get_json()["instruments"]
+            self.assertEqual(options["markets"], ["all", "indices", "csi_soe", "csi_state_owned", "unmapped"])
+            self.assertEqual(names[0]["symbol"], "000955.CSI")
+            self.assertEqual(names[0]["name"], "国企指数新名称")
+            self.assertNotIn("pool", names[0])
+            self.assertEqual(options["labels"], {"csi_soe": "中证央企", "csi_state_owned": names[0]["name"]})
+            self.assertEqual(client.get("/api/markets?region=cn").get_json(),
+                             {"region": "cn", "markets": ["all", "csi_soe"]})
+
 
 if __name__ == "__main__":
     unittest.main()

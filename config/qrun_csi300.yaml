@@ -1,0 +1,60 @@
+# 使用：time python tools/qrun/train_run.py --config ~/.qlib/qrun_csi300.yaml
+# 显式 shell 参数优先；未列出的参数沿用脚本默认值。
+# out_dir 是根目录，最终输出：/data/tmp/rolling_csi300_120_d12_300_005/
+
+# 市场与因子
+symbols: csi300
+benchmark: 000300.sh
+data_root: /data/qlib_data
+factor_files: alpha94.yaml,factors_small.yaml,factors_cost.yaml
+
+# 时间区间
+train_start: '2008-01-04'
+train_end: '2019-01-29'
+fit_start: '2008-01-04'
+fit_end: '2010-12-31'
+valid_start: '2019-02-28'
+valid_end: '2022-09-19'
+test_start: '2022-10-20'
+test_end: '2026-10-23'
+
+# 策略
+topk: 15
+hold_thresh: 2
+n_drop: 1
+
+# 预测分后处理
+tilt_low: 0.0
+pe_penalty: 0.04
+pe_high_threshold: 200.0
+new_stock_min_sessions: 250
+new_stock_observation_sessions: 500
+new_stock_penalty: 0.04
+st_penalty: 0.005,0.04,0.4
+
+# 模型与滚动训练
+early_stopping_metric: rank_ic_z
+rolling_train_step: 120
+rolling_step: 120
+rolling_exp_name: rolling_csi300_120_d12_300_005
+out_dir: /data/tmp/
+
+# 标签与模型超参数
+label_expr: Ref(Mean($open, 3), -12)/Ref($open, -1) - 1
+label_horizon: 13
+min_data_in_leaf: 300
+lambda_l1: 0.1
+lambda_l2: 2.0
+learning_rate: 0.05
+lock_thread_rand: false
+early_stopping_rounds: 100
+parallel: 1
+max_depth: 5
+num_leaves: 26
+colsample_bytree: 1.0
+subsample: 1.0
+
+# 仓位与排名出清
+equal_weight_target: true
+rank_exit_threshold: 200
+max_n_drop: 5

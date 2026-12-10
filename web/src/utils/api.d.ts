@@ -7,7 +7,11 @@ declare module '@/utils/api' {
   export function submitUserInteraction(data: any): Promise<any>;
   export function getStdoutDownloadUrl(traceId: string): string;
   export function getRegions(): Promise<{ regions: string[]; default_region: string }>;
-  export function getMarkets(region: string): Promise<{ region: string; markets: string[] }>;
+  export function getMarkets(region: string, options?: { includeIndices?: boolean }): Promise<{
+    region: string;
+    markets: string[];
+    labels?: Record<string, string>;
+  }>;
   export function getInstruments(region: string, market?: string): Promise<{
     region: string;
     market: string;

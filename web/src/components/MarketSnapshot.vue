@@ -72,6 +72,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, h } from "vue";
 import { getMarkets, getMarketSnapshot } from "@/utils/api";
+import { marketSelectOptions } from "@/utils/marketLabels";
 import { useRoute, useRouter } from "vue-router";
 import { formatSnapshotNumber as fmt } from "@/utils/marketSnapshot";
 
@@ -84,6 +85,7 @@ const emit = defineEmits<{
 const route = useRoute();
 const router = useRouter();
 const markets = ref<string[]>([]);
+const marketLabels = ref<Record<string, string>>({});
 const selectedMarket = ref<string>((route.query.market as string) || "csi300");
 const singleHref = computed(() => router.resolve({
   path: route.path,
@@ -100,9 +102,7 @@ const tableWidth = ref(1100);
 // Prediction join metadata: { market, date, total, joined } or null.
 const predictions = ref<any>(null);
 
-const marketOptions = computed(() =>
-  markets.value.map(m => ({ label: m, value: m }))
-);
+const marketOptions = computed(() => marketSelectOptions(markets.value, marketLabels.value));
 
 // Industry filter shows industry_name (中文), table column shows industry_code.
 const industryOptions = computed(() => {
@@ -224,8 +224,9 @@ function onRowClick({ rowData }: any) {
 
 async function loadMarkets() {
   try {
-    const res = await getMarkets(props.region);
+    const res = await getMarkets(props.region, { includeIndices: true });
     markets.value = Array.isArray(res.markets) ? res.markets : [];
+    marketLabels.value = res.labels || {};
     if (markets.value.length && !markets.value.includes(selectedMarket.value)) {
       selectedMarket.value = markets.value[0];
     }

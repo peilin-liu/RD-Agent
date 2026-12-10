@@ -1,0 +1,85 @@
+# 使用：python tools/qrun/train_run.py --config ~/.qlib/qrun_csiall.yaml
+# 显式 shell 参数优先；未列出的参数沿用脚本默认值。
+# out_dir 是根目录，最终输出：/data/tmp/roll_120_all_ln4000_d12/
+
+# 运行路径
+qlib_root: /home/projects/qlib
+mlruns_dir: null
+
+# 市场与数据（股票池按原命令保留 all）
+region: cn
+symbols: all
+data_root: /data/qlib_data
+industry_csv: symbol_industry.csv
+benchmark: 932000.CSI
+factor_dir: ~/.rd-agent/
+factor_files: alpha94.yaml,factors_small_pruned5.yaml,factors_cost_stable.yaml
+
+# 时间区间
+train_start: '2008-12-19'
+train_end: '2022-01-14'
+fit_start: '2010-12-20'
+fit_end: '2013-12-24'
+valid_start: '2022-02-16'
+valid_end: '2025-09-12'
+test_start: '2025-10-10'
+test_end: '2026-11-05'
+
+# 策略
+topk: 15
+hold_thresh: 1
+n_drop: 1
+
+# 预测分后处理
+tilt_low: 0.0
+pe_penalty: 0.04
+pe_high_threshold: 200.0
+new_stock_min_sessions: 250
+new_stock_observation_sessions: 500
+new_stock_penalty: 0.04
+st_penalty: 0.005,0.04,0.4
+
+# 模型与滚动训练
+early_stopping_metric: rank_ic_z
+rolling_train_step: 120
+rolling_step: 120
+rolling_exp_name: roll_120_all_ln5000_d12_3w
+out_dir: /data/tmp/
+
+# 标签与模型超参数
+label_expr: Ref(Mean($open, 3), -12)/Ref($open, -1) - 1
+label_horizon: 13
+min_data_in_leaf: 5000
+lambda_l1: 1.0
+lambda_l2: 20.0
+learning_rate: 0.05
+lock_thread_rand: false
+early_stopping_rounds: 100
+parallel: 1
+num_threads: 16
+max_depth: 7
+num_leaves: 63
+colsample_bytree: 1.0
+subsample: 1.0
+
+# 仓位与排名出清
+equal_weight_target: true
+rank_exit_threshold: 500
+max_n_drop: 10
+
+risk_rules:
+  max_industry_position: 0.1
+  loss_exit:  # 整段不配置则关闭；配置时以下三项必须齐全。数值仅为示例。
+    loss_tolerance_days: 5  # 持仓交易日数 >= 此值且浮亏达到阈值，触发退出。
+    loss_threshold: 0.05  # 买卖共用亏损比例；必须在 (0, 1) 内。
+    rebuy_cooldown_days: 5  # 实际亏损卖出当日及后续 K 个交易日禁买。
+  industry_position_limits:
+    bank:
+      industry_codes: [801782.SI, 801783.SI, 801784.SI]
+      limit: 0.14
+    ai_tech:
+      industry_codes: [801081.SI, 801102.SI, 801083.SI, 801084.SI]
+      limit: 0.14
+    minerals:
+      industry_codes: [801056.SI, 801054.SI]
+      limit: 0.14

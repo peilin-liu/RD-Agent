@@ -54,7 +54,7 @@
           </el-button>
         </div>
         <div class="list-summary">
-          <span>{{ marketLabel(selectedMarket) }}</span>
+          <span>{{ marketLabel(selectedMarket, marketLabels) }}</span>
           <span>{{ filteredSymbols.length }} / {{ constituents.length }} 只</span>
         </div>
         <div v-if="symbolsError" class="sidebar-error" role="alert">
@@ -99,7 +99,7 @@
           <el-date-picker v-model="endDate" type="date" placeholder="结束日期" value-format="YYYY-MM-DD" @change="onDateChange" class="date-picker" />
           <el-select-v2 v-model="adjustment" :options="adjustmentOptions" class="adjustment-select" aria-label="价格复权方式" @change="onAdjustmentChange" />
           <el-button type="primary" @click="refreshData" :loading="dataLoading" size="small">刷新</el-button>
-          <StockScreener v-model="stockScreen" :symbols="constituents" :metrics="metricsBySymbol" :fields="screeningIndicatorFields" :chip-fields="screeningChipFields" :market="marketLabel(selectedMarket)"
+          <StockScreener v-model="stockScreen" :symbols="constituents" :metrics="metricsBySymbol" :fields="screeningIndicatorFields" :chip-fields="screeningChipFields" :market="marketLabel(selectedMarket, marketLabels)"
             :date="metricsDate || screeningDate" :loading="metricsLoading || symbolsLoading" :ready="metricsLoaded" :error="metricsError" @retry="loadMetrics()" />
           <span v-if="metricsLoading" class="metrics-loading" role="status">正在计算选股指标…</span>
           <div v-if="screenActive" class="screen-controls" role="group" aria-label="已选筛选条件" aria-live="polite">
@@ -221,6 +221,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick, h } from "vue";
 import { getSymbols, getOHLCV, getDataRange, getMarkets, getInstruments, getMarketSnapshot } from "@/utils/api";
+import { marketLabel, marketSelectOptions } from "@/utils/marketLabels";
 import { snapshotSortFields, snapshotNumber, formatSnapshotNumber } from "@/utils/marketSnapshot";
 import { chipLayers, chipNumber } from "@/utils/chips";
 import type { PriceAdjustment } from "@/utils/api";
@@ -316,17 +317,8 @@ function toggleSortOrder() { sortOrder.value = sortOrder.value === "asc" ? "desc
 let constituentsRequest = 0;
 let chartRequest = 0;
 let metricsRequest = 0;
-const MARKET_LABELS: Record<string, string> = {
-  all: "全部股票", csi300: "沪深300", csi500: "中证500", csi1000: "中证1000",
-  csi2000: "中证2000", sse50: "上证50", csi_dividend: "中证红利", csi_soe: "中证国企",
-  csi_soe_dividend: "国企红利", csi800_consumer: "中证800消费", csi800_healthcare: "中证800医药",
-  main_board: "主板", bj_board: "北交所", chinext: "创业板", chinext_board: "创业板",
-  star_board: "科创板", custom_6in1: "自定义 6 合 1",
-};
-function marketLabel(market: string) { return MARKET_LABELS[market] || market; }
-const marketOptions = computed(() => markets.value.map(m => ({
-  label: `${marketLabel(m)}${MARKET_LABELS[m] ? ` · ${m}` : ""}`, value: m,
-})));
+const marketLabels = ref<Record<string, string>>({});
+const marketOptions = computed(() => marketSelectOptions(markets.value, marketLabels.value));
 const filteredSymbols = computed(() => {
   const query = symbolSearch.value.trim().toLowerCase();
   const rows = screenedSymbols.value.filter(s => !query || `${s.symbol} ${s.name || ""}`.toLowerCase().includes(query));
@@ -617,12 +609,14 @@ async function loadMarkets() {
   marketsLoading.value = true;
   symbolsError.value = "";
   try {
-    const res = await getMarkets(props.region);
+    const res = await getMarkets(props.region, { includeIndices: true });
     if (!Array.isArray(res?.markets)) throw apiError(res, "无法加载指数列表");
     markets.value = res.markets;
+    marketLabels.value = res.labels || {};
     if (!markets.value.includes(selectedMarket.value)) selectedMarket.value = markets.value[0] || "all";
   } catch (error: any) {
     markets.value = [];
+    marketLabels.value = {};
     symbolsError.value = error?.message || "无法加载指数列表";
   } finally { marketsLoading.value = false; }
 }

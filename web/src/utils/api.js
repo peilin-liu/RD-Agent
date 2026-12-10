@@ -134,8 +134,9 @@ export function getRegions() {
     })
 }
 
-export function getMarkets(region) {
+export function getMarkets(region, { includeIndices = false } = {}) {
     const query = new URLSearchParams({ region });
+    if (includeIndices) query.set("include_indices", "1");
     return request({
         url: url + "api/markets?" + query.toString(),
         method: 'get',

@@ -101,6 +101,7 @@ market has no entry here, it falls back to the legacy convention
 /data/win_share).
 """
 
+import csv
 import json
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -257,6 +258,11 @@ def set_default_region(region: str) -> None:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
+def _market_pool_names(provider_uri: str) -> list[str]:
+    instruments = Path(provider_uri) / "instruments"
+    return sorted(path.stem for path in instruments.glob("*.txt") if path.is_file())
+
+
 class MarketCache:
     """进程内单例缓存：扫描每个 region 的 instruments 目录得到可用 market 列表。
 
@@ -284,11 +290,7 @@ class MarketCache:
             ri = get_region_config(region)
         except KeyError:
             return []
-        instruments_dir = Path(ri.qlib_data_path) / "instruments"
-        if not instruments_dir.is_dir():
-            return []
-        markets = sorted(p.stem for p in instruments_dir.glob("*.txt") if p.is_file())
-        return markets
+        return _market_pool_names(ri.qlib_data_path)
 
     def scan_all_regions(self) -> dict[str, list[str]]:
         """遍历所有已配置 region，扫描各自的 instruments 目录并缓存结果。"""
@@ -311,6 +313,52 @@ def get_cached_markets(region: str) -> list[str]:
 def scan_all_regions() -> dict[str, list[str]]:
     """便捷包装：扫描所有 region 并初始化/刷新进程内 MarketCache。"""
     return MarketCache.instance().scan_all_regions()
+
+
+def benchmark_catalog_path(symbols_path: str, region: str) -> Path:
+    path = Path(symbols_path)
+    directory = path.parent if path.is_file() else path
+    return directory / f"{region}_benchmarks.csv"
+
+
+def _benchmark_catalog(path: Path) -> list[dict[str, str]]:
+    """Read the first entry per benchmark, preserving order and the optional pool association."""
+    if not path.is_file():
+        return []
+    members = {}
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            symbol = (row.get("symbol") or "").strip()
+            if symbol and symbol not in members:
+                members[symbol] = {
+                    "symbol": symbol,
+                    "name": (row.get("name") or "").strip(),
+                    "listing_date": (row.get("listing_date") or "").strip(),
+                    "pool": (row.get("pool") or "").strip(),
+                }
+    return list(members.values())
+
+
+def read_benchmark_instruments(path: Path) -> list[dict[str, str]]:
+    return [
+        {"symbol": row["symbol"], "name": row["name"], "listing_date": row["listing_date"],
+         "industry_code": "", "industry_name": ""}
+        for row in _benchmark_catalog(path)
+    ]
+
+
+def get_explorer_markets(region: str) -> tuple[list[str], dict[str, str]]:
+    """Discover today's installed pools and label benchmark pools from the same catalog as the index list."""
+    try:
+        config = get_region_config(region)
+    except KeyError:
+        return [], {}
+    markets = _market_pool_names(config.qlib_data_path)
+    catalog = _benchmark_catalog(benchmark_catalog_path(config.symbols_path, region))
+    labels = {row["pool"]: row["name"] for row in catalog if row["pool"] in markets and row["name"]}
+    if catalog and "indices" not in markets:
+        markets.insert(1, "indices")
+    return markets, labels
 
 
 class BenchmarkCache:
@@ -340,18 +388,8 @@ class BenchmarkCache:
             ri = get_region_config(region)
         except KeyError:
             return []
-        csv_path = Path(ri.symbols_path) / f"{region}_benchmarks.csv"
-        if not csv_path.is_file():
-            return []
-        import csv
-
-        result: list[str] = []
-        with open(csv_path, encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                sym = (row.get("symbol") or "").strip()
-                if sym:
-                    result.append(sym)
-        return result
+        catalog = benchmark_catalog_path(ri.symbols_path, region)
+        return [row["symbol"] for row in _benchmark_catalog(catalog)]
 
     def scan_all_benchmarks(self) -> dict[str, list[str]]:
         """遍历所有已配置 region，读各自的 benchmarks CSV 并缓存结果。"""
