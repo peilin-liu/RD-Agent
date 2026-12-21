@@ -5,6 +5,7 @@
       "market": "all",
       "benchmark": "000300.sh",
       "industry_csv_path": "/data/qlib_data/standard_csv/industry_reference/cn/symbol_industry.csv",
+      "prediction_pools_dir": "/data/win_share/symbols_predictions",
       "ohlcv_fields": {
         "open": "$open/$factor",
         "high": "$high/$factor",

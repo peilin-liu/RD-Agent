@@ -151,8 +151,9 @@ export function getBenchmarks(region) {
     })
 }
 
-export function getInstruments(region, market) {
+export function getInstruments(region, market, predDate) {
     const query = new URLSearchParams({ region, market: market || "all" });
+    if (predDate) query.set("pred_date", predDate);
     return request({
         url: url + "api/instruments/" + region + "?" + query.toString(),
         method: 'get',
@@ -160,9 +161,10 @@ export function getInstruments(region, market) {
 }
 
 const pendingSnapshots = new Map();
-export function getMarketSnapshot(region, market, date, adjustment, refresh = false) {
+export function getMarketSnapshot(region, market, date, adjustment, refresh = false, predDate) {
     const query = new URLSearchParams({ region, market: market || "all" });
     if (date) query.set("date", date);
+    if (predDate) query.set("pred_date", predDate);
     if (adjustment) {
         query.set("screening", "1");
         query.set("adjustment", adjustment);

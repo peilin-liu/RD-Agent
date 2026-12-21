@@ -12,14 +12,29 @@ declare module '@/utils/api' {
     markets: string[];
     labels?: Record<string, string>;
   }>;
-  export function getInstruments(region: string, market?: string): Promise<{
+  export function getInstruments(region: string, market?: string, predDate?: string): Promise<{
     region: string;
     market: string;
     constituents_date?: string;
-    instruments: Array<{ symbol: string; name: string; listing_date: string; industry_code: string; industry_name: string }>;
+    instruments: Array<{
+      symbol: string;
+      name: string;
+      listing_date: string;
+      industry_code: string;
+      industry_name: string;
+      pred_order?: number | null;
+      pred_rank?: number | null;
+      pred_score?: number | null;
+      pred_action?: string;
+    }>;
+    prediction_pool?: {
+      name: string;
+      date: string;
+      available_dates: string[];
+    } | null;
     error?: string;
   }>;
-  export function getMarketSnapshot(region: string, market?: string, date?: string, adjustment?: PriceAdjustment, refresh?: boolean): Promise<{
+  export function getMarketSnapshot(region: string, market?: string, date?: string, adjustment?: PriceAdjustment, refresh?: boolean, predDate?: string): Promise<{
     region: string;
     market: string;
     date: string;
@@ -41,6 +56,7 @@ declare module '@/utils/api' {
       pb: number | null;
       dv_ratio: number | null;
       dv_ttm: number | null;
+      pred_order?: number | null;
       pred_rank?: number | null;
       pred_score?: number | null;
       pred_action?: string;
@@ -60,6 +76,7 @@ declare module '@/utils/api' {
       date: string;
       total: number;
       joined: number;
+      available_dates?: string[];
     } | null;
     error?: string;
     screening?: boolean;

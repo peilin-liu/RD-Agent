@@ -20,7 +20,14 @@ from flask import Flask, jsonify, request, send_file, send_from_directory
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
 
-from rdagent.core.region_config import benchmark_catalog_path, read_benchmark_instruments
+from rdagent.core.region_config import (
+    benchmark_catalog_path,
+    is_prediction_pool,
+    prediction_pool_name,
+    read_benchmark_instruments,
+    read_prediction_pool_csv,
+    resolve_prediction_pool_file,
+)
 from rdagent.log.server.qlib_script_api import api as qlib_script_api
 from rdagent.log.storage import FileStorage
 from rdagent.log.ui.conf import UI_SETTING
@@ -894,6 +901,20 @@ PREDICTION_ROOT = Path(os.environ.get("PREDICTION_ROOT", "/data/win_share"))
 _pred_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 _pred_lock = threading.Lock()
 _PRED_FILE_RE = re.compile(r"^predictions_(\d{4}-\d{2}-\d{2})\.csv$", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_pred_date_param(raw: str | None) -> tuple[str | None, bool]:
+    val = (raw or "").strip()
+    if not val:
+        return None, True
+    if not _ISO_DATE_RE.match(val):
+        return None, False
+    try:
+        datetime.strptime(val, "%Y-%m-%d")
+    except ValueError:
+        return None, False
+    return val, True
 
 
 def _predictions_date(path: Path) -> str | None:
@@ -980,9 +1001,11 @@ class QlibDataProvider:
         self.pit_factors = ri.pit_factors if ri.pit_factors else {}
         self.pit_overlay_fields = ri.pit_overlay_fields if ri.pit_overlay_fields else []
         self.prediction_dirs = ri.predictions if ri.predictions else {}
+        self.prediction_pools_dir = ri.prediction_pools_dir
         self.price_adjustment = ri.price_adjustment
         self.chips = ri.chips
         self._price_anchor_cache: dict[tuple[str, str], dict] = {}
+        self._prediction_pool_cache: dict[str, tuple[tuple[int, int], list[dict]]] = {}
         self._screening_cache = ScreeningSnapshotCache()
         self._symbols: list[dict] = []
         self._verify_data_dir()
@@ -1097,19 +1120,92 @@ class QlibDataProvider:
                 app.logger.warning(f"Failed to load industry csv {ind_path}: {e}")
         self._symbols_meta = meta
 
-    def _read_instruments(self, market: str) -> list[dict]:
-        """Return members of the pool's latest available snapshot."""
-        rows, _ = self.instrument_snapshot(market)
+    def _resolve_prediction_pool(
+        self, market: str, pred_date: str | None = None
+    ) -> tuple[str, str, Path | None, list[str]]:
+        pool_name = prediction_pool_name(market)
+        pools_dir = getattr(self, "prediction_pools_dir", "")
+        if not pool_name or not pools_dir:
+            return pool_name or "", "", None, []
+        resolved_date, csv_path, available_dates = resolve_prediction_pool_file(
+            pools_dir, pool_name, pred_date=pred_date
+        )
+        return pool_name, resolved_date, csv_path, available_dates
+
+    def _read_prediction_csv_cached(self, csv_path: Path) -> list[dict]:
+        try:
+            stat = csv_path.stat()
+            sig = (stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            return []
+        cache = getattr(self, "_prediction_pool_cache", None)
+        key = str(csv_path)
+        if cache is not None:
+            cached = cache.get(key)
+            if cached and cached[0] == sig:
+                return cached[1]
+        rows = read_prediction_pool_csv(csv_path)
+        if cache is not None:
+            cache[key] = (sig, rows)
         return rows
 
-    def _instrument_path(self, market: str) -> Path:
+    def prediction_pool_snapshot(
+        self, market: str, pred_date: str | None = None
+    ) -> tuple[list[dict], str, dict | None]:
+        """Load symbols from a prediction CSV pool in exact file order, joined with metadata."""
+        pool_name, resolved_date, csv_path, available_dates = self._resolve_prediction_pool(market, pred_date)
+        if csv_path is None:
+            meta = {"name": pool_name, "date": "", "available_dates": []} if pool_name else None
+            return [], "", meta
+        raw_rows = self._read_prediction_csv_cached(csv_path)
+        symbols_meta = getattr(self, "_symbols_meta", {}) or {}
+        rows: list[dict] = []
+        for item in raw_rows:
+            sym = item["symbol"]
+            meta = symbols_meta.get(sym, {})
+            rows.append(
+                {
+                    "symbol": sym,
+                    "name": meta.get("name") or item.get("name", ""),
+                    "listing_date": meta.get("listing_date", ""),
+                    "industry_code": meta.get("industry_code") or item.get("industry_code", ""),
+                    "industry_name": meta.get("industry_name", ""),
+                    "pred_order": item["pred_order"],
+                    "pred_rank": item["pred_rank"],
+                    "pred_score": item["pred_score"],
+                    "pred_action": item["pred_action"],
+                }
+            )
+        pool_meta = {
+            "name": pool_name,
+            "date": resolved_date,
+            "available_dates": available_dates,
+        }
+        return rows, resolved_date, pool_meta
+
+    def _read_instruments(self, market: str, pred_date: str | None = None) -> list[dict]:
+        """Return members of the pool's latest available snapshot."""
+        rows, _ = (
+            self.instrument_snapshot(market, pred_date=pred_date)
+            if pred_date
+            else self.instrument_snapshot(market)
+        )
+        return rows
+
+    def _instrument_path(self, market: str, pred_date: str | None = None) -> Path:
+        if is_prediction_pool(market):
+            _, _, csv_path, _ = self._resolve_prediction_pool(market, pred_date)
+            if csv_path is not None:
+                return csv_path
+            base = getattr(self, "prediction_pools_dir", "") or self.provider_uri
+            return Path(base) / f"__missing__{market}"
         if market == "indices" and self.region == "cn":
             catalog = benchmark_catalog_path(self.symbols_path, self.region)
             if catalog.is_file():
                 return catalog
         return Path(self.provider_uri) / "instruments" / f"{market}.txt"
 
-    def instrument_snapshot(self, market: str) -> tuple[list[dict], str]:
+    def instrument_snapshot(self, market: str, pred_date: str | None = None) -> tuple[list[dict], str]:
         """Resolve membership against the pool's coverage, not the price calendar.
 
         Index membership files may be updated later than daily prices. Their
@@ -1117,6 +1213,9 @@ class QlibDataProvider:
         removal date. Keep only intervals covering that snapshot and de-duplicate
         symbols with multiple intervals. Never include future membership.
         """
+        if is_prediction_pool(market):
+            rows, date, _ = self.prediction_pool_snapshot(market, pred_date=pred_date)
+            return rows, date
         inst_path = self._instrument_path(market)
         if inst_path.suffix == ".csv":
             # The benchmark catalog lists the indices themselves and has no snapshot date.
@@ -1174,14 +1273,16 @@ class QlibDataProvider:
 
         return chip_screening_fields(getattr(self, "chips", {}))
 
-    def market_snapshot(self, market: str, date: str, screening: bool = False) -> list[dict]:
+    def market_snapshot(
+        self, market: str, date: str, screening: bool = False, pred_date: str | None = None
+    ) -> list[dict]:
         """Latest-day (or given date) snapshot for all symbols in a market.
 
         Resolves each alias's Qlib expression from config ohlcv_fields/tech_fields,
         batch-queries D.features for all instruments on `date`, then joins with
         _symbols_meta (name/industry). Unit conversions live in config expressions.
         """
-        inst = self._read_instruments(market)
+        inst = self._read_instruments(market, pred_date=pred_date) if pred_date else self._read_instruments(market)
         if not inst:
             return []
         symbols = [r["symbol"] for r in inst]
@@ -1220,10 +1321,22 @@ class QlibDataProvider:
             }
             for alias, expr in alias_to_expr.items():
                 row[alias] = _num(r.get(expr))
+            for pred_key in ("pred_order", "pred_rank", "pred_score", "pred_action"):
+                if pred_key in meta:
+                    row[pred_key] = meta[pred_key]
             out.append(row)
+        if is_prediction_pool(market):
+            out.sort(key=lambda item: (item.get("pred_order") is None, item.get("pred_order") or 0))
         return out
 
-    def screened_snapshot(self, market: str, date: str, adjustment: str, refresh: bool = False) -> list[dict]:
+    def screened_snapshot(
+        self,
+        market: str,
+        date: str,
+        adjustment: str,
+        refresh: bool = False,
+        pred_date: str | None = None,
+    ) -> list[dict]:
         def revision(path):
             try:
                 stat = path.stat()
@@ -1232,11 +1345,23 @@ class QlibDataProvider:
                 return None
 
         root = Path(self.provider_uri)
-        key = (market, date, adjustment, revision(root / "calendars/day.txt"),
-               revision(self._instrument_path(market)))
+        inst_path = self._instrument_path(market, pred_date=pred_date) if pred_date else self._instrument_path(market)
+        key = (
+            market,
+            pred_date or "",
+            date,
+            adjustment,
+            revision(root / "calendars/day.txt"),
+            str(inst_path),
+            revision(inst_path),
+        )
 
         def compute():
-            rows = self.market_snapshot(market, date, screening=True)
+            rows = (
+                self.market_snapshot(market, date, screening=True, pred_date=pred_date)
+                if pred_date
+                else self.market_snapshot(market, date, screening=True)
+            )
             metrics = self.screening_metrics([row["symbol"] for row in rows], date, adjustment)
             chip_metrics = self.chip_snapshot_metrics([row["symbol"] for row in rows], date, adjustment)
             for row in rows:
@@ -1347,10 +1472,13 @@ class QlibDataProvider:
         return df, anchors
 
     def adjust_chip_prices(self, df: pd.DataFrame, mode: str, fields: dict) -> tuple[pd.DataFrame, dict]:
-        """Vendor costs are latest-anchor qfq; convert only cost prices, never rates."""
+        """Convert chip cost prices to ``mode`` (``qfq`` / ``hfq`` / ``none``), never rates."""
         expressions = list(set(fields.values()))
         if not expressions or not df[expressions].notna().any().any():
             return df, {}
+        stored_mode = getattr(self, "chips", {}).get("price_adjustment", "qfq")
+        if stored_mode == "none":
+            return self.adjust_prices(df, mode, expressions)
         instruments = df.index.get_level_values("instrument")
         anchors = self.latest_price_anchors(list(instruments.unique()))
         if mode == "qfq":
@@ -1512,10 +1640,16 @@ def get_ohlcv(region: str):
         applied_adjustment = adjustment if price_expressions else "stored"
         adjustment_field = {"qfq": "$factor", "hfq": "$factor*$adjclose/$close"}.get(applied_adjustment)
         helper_fields = [adjustment_field] if adjustment_field else []
-        if chip_prices and adjustment != "qfq":
-            helper_fields.append("$factor")
-            if adjustment == "hfq":
-                helper_fields.append("$factor*$adjclose/$close")
+        chip_source_adjustment = chips.get("price_adjustment", "qfq") if chips else None
+        if chip_prices:
+            if chip_source_adjustment == "none":
+                chip_helper = {"qfq": "$factor", "hfq": "$factor*$adjclose/$close"}.get(adjustment)
+                if chip_helper:
+                    helper_fields.append(chip_helper)
+            elif adjustment != "qfq":
+                helper_fields.append("$factor")
+                if adjustment == "hfq":
+                    helper_fields.append("$factor*$adjclose/$close")
         added_helpers = [field for field in dict.fromkeys(helper_fields) if field not in all_fields]
         all_fields.extend(added_helpers)
 
@@ -1576,7 +1710,7 @@ def get_ohlcv(region: str):
                 "price_fields": list(chip_prices),
                 "rate_fields": list(chip_rates),
                 "default_layers": chips.get("default_layers", []),
-                "source_adjustment": "qfq" if chips else None,
+                "source_adjustment": chip_source_adjustment,
                 "adjustment": adjustment,
                 "anchors": chip_anchors,
             },
@@ -1637,12 +1771,26 @@ def get_instruments(region: str):
     """Return symbols from a market's latest available membership snapshot.
 
     Query: ?market=csi300 -> reads instruments/csi300.txt and joins metadata.
+    Query: ?market=pred:all_valueback[&pred_date=YYYY-MM-DD] -> reads prediction CSV
+    in exact file order and returns available prediction dates.
     constituents_date reports the pool's coverage, independently of price data.
     """
     market = request.args.get("market") or "all"
+    pred_date, pred_date_valid = _parse_pred_date_param(request.args.get("pred_date"))
+    if not pred_date_valid:
+        return jsonify({"error": "pred_date must be YYYY-MM-DD"}), 400
     provider = _get_provider(region)
     if provider is None:
         return jsonify({"error": f"Region '{region}' not loaded"}), 503
+    if is_prediction_pool(market):
+        rows, date, pool_meta = provider.prediction_pool_snapshot(market, pred_date=pred_date)
+        return jsonify({
+            "region": region,
+            "market": market,
+            "instruments": rows,
+            "constituents_date": date,
+            "prediction_pool": pool_meta,
+        }), 200
     rows, date = provider.instrument_snapshot(market)
     return jsonify({"region": region, "market": market, "instruments": rows, "constituents_date": date}), 200
 
@@ -1656,6 +1804,9 @@ def get_market_snapshot(region: str):
     joined with symbols_meta. Used by the Market Snapshot table view.
     """
     market = request.args.get("market") or "all"
+    pred_date, pred_date_valid = _parse_pred_date_param(request.args.get("pred_date"))
+    if not pred_date_valid:
+        return jsonify({"error": "pred_date must be YYYY-MM-DD"}), 400
     provider = _get_provider(region)
     if provider is None:
         return jsonify({"error": f"Region '{region}' not loaded"}), 503
@@ -1669,18 +1820,45 @@ def get_market_snapshot(region: str):
     try:
         date = provider._parse_date(date)
         if screening:
-            rows = provider.screened_snapshot(market, date, adjustment, refresh=request.args.get("refresh") == "1")
+            if pred_date:
+                rows = provider.screened_snapshot(
+                    market, date, adjustment, refresh=request.args.get("refresh") == "1", pred_date=pred_date
+                )
+            else:
+                rows = provider.screened_snapshot(market, date, adjustment, refresh=request.args.get("refresh") == "1")
         else:
-            rows = provider.market_snapshot(market, date)
+            if pred_date:
+                rows = provider.market_snapshot(market, date, pred_date=pred_date)
+            else:
+                rows = provider.market_snapshot(market, date)
     except Exception as e:
         import traceback as tb
         return jsonify({"error": str(e), "trace": tb.format_exc()}), 500
-    # Join prediction scores (region config `predictions` mapping, fallback to
-    # <PREDICTION_ROOT>/<market>_valueback). The file date is inferred from the
-    # filename and matched to the snapshot date (latest file with date <= the
-    # viewed date). Symbols without a prediction keep null pred_* fields.
+    # Join prediction scores. Prediction pools (`pred:<name>`) carry their own
+    # CSV metadata; regular markets use region config `predictions` mapping with
+    # fallback to <PREDICTION_ROOT>/<market>_valueback.
     predictions = None
-    if market and market != "all":
+    if is_prediction_pool(market):
+        pool_rows, resolved_pred_date, pool_meta = provider.prediction_pool_snapshot(market, pred_date=pred_date)
+        if pool_meta and resolved_pred_date:
+            pred_by_sym = {r["symbol"].upper(): r for r in pool_rows}
+            joined = 0
+            for row in rows:
+                p = pred_by_sym.get((row.get("symbol") or "").upper())
+                if p:
+                    row["pred_order"] = p["pred_order"]
+                    row["pred_rank"] = p["pred_rank"]
+                    row["pred_score"] = p["pred_score"]
+                    row["pred_action"] = p["pred_action"]
+                    joined += 1
+            predictions = {
+                "market": pool_meta["name"],
+                "date": resolved_pred_date,
+                "total": len(pool_rows),
+                "joined": joined,
+                "available_dates": pool_meta["available_dates"],
+            }
+    elif market and market != "all":
         pred = _load_predictions(market, provider.prediction_dirs, as_of=date)
         if pred:
             joined = 0

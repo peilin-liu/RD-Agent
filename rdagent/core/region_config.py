@@ -69,9 +69,10 @@ Market snapshots always use the nominal fields.
 `chips` optionally configures cost-distribution overlays: `price_fields` maps
 cost aliases to Qlib expressions, `rate_fields` maps percentage aliases, and
 `default_layers` lists initially enabled fields or `band_70` / `band_90`.
-`chips.price_adjustment` must be `qfq`: vendor costs must share the latest
-market-data front-adjustment anchor. Reconcile vendor history after corporate
-actions before mixing snapshots collected on different adjustment anchors.
+`chips.price_adjustment` must be `qfq` (vendor latest-anchor front-adjusted
+costs, default) or `none` (nominal cost expressions such as `$cost_50pct/$factor`,
+converted via the same rules as `ohlcv_fields`). Reconcile vendor history after
+corporate actions before mixing snapshots collected on different adjustment anchors.
 The API converts cost prices with the chart mode; percentage fields stay 0–100.
 
 `pit_factors` (optional): map of factor name → Qlib expression. Despite the
@@ -99,10 +100,21 @@ the latest one <= the snapshot date being viewed, and can sort by rank. When a
 market has no entry here, it falls back to the legacy convention
 `<PREDICTION_ROOT>/<market>_valueback/` (PREDICTION_ROOT defaults to
 /data/win_share).
+
+`prediction_pools_dir` (optional): root directory containing prediction pool
+subdirectories (default `/data/win_share/symbols_predictions` for `cn`, or env
+`PREDICTION_POOLS_DIR`). Each subdirectory holding dated CSV files
+(`predictions_YYYY-MM-DD.csv` or `YYYY-MM-DD.csv`) is exposed in Data Explorer
+as a selectable stock pool (`pred:<dir_name>`) whose symbols and default order
+come directly from the selected CSV file.
 """
 
 import csv
 import json
+import math
+import os
+import re
+from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass, field
 from threading import Lock
@@ -153,6 +165,7 @@ class RegionInfo:
     # market -> prediction scores dir/file. The market-snapshot UI joins the
     # latest predictions_*.csv from the configured path into the index view.
     predictions: dict = field(default_factory=dict)
+    prediction_pools_dir: str = ""
     price_adjustment: str = "qfq"
     chips: dict = field(default_factory=dict)
 
@@ -201,12 +214,19 @@ def get_region_config(region: Optional[str] = None) -> RegionInfo:
         inject_pit = bool(ri.get("inject_pit_factors", False))
         pit_overlay = [str(k) for k in ri.get("pit_overlay_fields", []) if str(k) in pit_factors]
         predictions = {str(k): _resolve_path(str(v)) for k, v in (ri.get("predictions") or {}).items()}
+        default_pred_pools = (
+            os.environ.get("PREDICTION_POOLS_DIR", "/data/win_share/symbols_predictions")
+            if region == "cn"
+            else ""
+        )
+        raw_pred_pools = ri.get("prediction_pools_dir", default_pred_pools)
+        prediction_pools_dir = _resolve_path(str(raw_pred_pools)) if raw_pred_pools else ""
         price_adjustment = ri.get("price_adjustment", "qfq")
         if price_adjustment not in ("none", "qfq", "hfq"):
             raise ValueError(f"Invalid price_adjustment for {region}: {price_adjustment}")
         chips = ri.get("chips") or {}
-        if chips and chips.get("price_adjustment", "qfq") != "qfq":
-            raise ValueError(f"Unsupported chips.price_adjustment for {region}; expected qfq")
+        if chips and chips.get("price_adjustment", "qfq") not in ("qfq", "none"):
+            raise ValueError(f"Unsupported chips.price_adjustment for {region}; expected qfq or none")
         chips = {
             **chips,
             "price_fields": _normalize_fields(chips.get("price_fields")),
@@ -226,12 +246,18 @@ def get_region_config(region: Optional[str] = None) -> RegionInfo:
             pit_factors=pit_factors,
             pit_overlay_fields=pit_overlay,
             predictions=predictions,
+            prediction_pools_dir=prediction_pools_dir,
             price_adjustment=price_adjustment,
             chips=chips,
         )
 
     if region in _DEFAULT_REGIONS:
         ri = _DEFAULT_REGIONS[region]
+        default_pred_pools = (
+            os.environ.get("PREDICTION_POOLS_DIR", "/data/win_share/symbols_predictions")
+            if region == "cn"
+            else ""
+        )
         return RegionInfo(
             qlib_data_path=_resolve_path(ri["qlib_data_path"]),
             market=ri["market"],
@@ -239,6 +265,7 @@ def get_region_config(region: Optional[str] = None) -> RegionInfo:
             symbols_path="/data/qlib_data/symbols",
             ohlcv_fields=dict(_DEFAULT_OHLCV),
             tech_fields=dict(_DEFAULT_TECH),
+            prediction_pools_dir=_resolve_path(default_pred_pools) if default_pred_pools else "",
         )
 
     raise KeyError(f"Unknown region: {region}. Available: {get_available_regions()}")
@@ -347,6 +374,190 @@ def read_benchmark_instruments(path: Path) -> list[dict[str, str]]:
     ]
 
 
+PREDICTION_POOL_PREFIX = "pred:"
+_PREDICTION_POOL_FILE_RE = re.compile(
+    r"^(?:predictions_)?(\d{4}-\d{2}-\d{2}|\d{8})\.csv$",
+    re.IGNORECASE,
+)
+
+
+def is_prediction_pool(market: str) -> bool:
+    return isinstance(market, str) and market.startswith(PREDICTION_POOL_PREFIX)
+
+
+def prediction_pool_name(market: str) -> Optional[str]:
+    """Extract and validate the subdirectory name from a `pred:<name>` market id."""
+    if not is_prediction_pool(market):
+        return None
+    name = market[len(PREDICTION_POOL_PREFIX) :].strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        return None
+    return name
+
+
+def parse_prediction_file_date(filename: str) -> Optional[str]:
+    """Extract normalized YYYY-MM-DD date from a prediction CSV filename."""
+    match = _PREDICTION_POOL_FILE_RE.match(filename)
+    if not match:
+        return None
+    raw = match.group(1)
+    normalized = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}" if len(raw) == 8 else raw
+    try:
+        datetime.strptime(normalized, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return normalized
+
+
+def _resolve_pool_subdir(pools_dir: str | Path, pool_name: str) -> Optional[Path]:
+    if not pools_dir or not pool_name:
+        return None
+    root = Path(pools_dir).expanduser()
+    if not root.is_dir():
+        return None
+    try:
+        root_resolved = root.resolve()
+        candidate = (root / pool_name).resolve()
+        if candidate.parent != root_resolved or not candidate.is_dir():
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
+def list_prediction_pool_files(pools_dir: str | Path, pool_name: str) -> list[tuple[str, Path]]:
+    """Return dated prediction CSV files in a pool directory, newest first."""
+    subdir = _resolve_pool_subdir(pools_dir, pool_name)
+    if subdir is None:
+        return []
+    by_date: dict[str, Path] = {}
+    try:
+        entries = list(subdir.iterdir())
+    except OSError:
+        return []
+    for entry in sorted(entries, key=lambda p: p.name):
+        if not entry.is_file():
+            continue
+        file_date = parse_prediction_file_date(entry.name)
+        if not file_date:
+            continue
+        existing = by_date.get(file_date)
+        # Prefer canonical `predictions_YYYY-MM-DD.csv` when multiple patterns share a date.
+        if existing is None or (
+            entry.name.lower().startswith("predictions_")
+            and not existing.name.lower().startswith("predictions_")
+        ):
+            by_date[file_date] = entry
+    return sorted(by_date.items(), key=lambda item: item[0], reverse=True)
+
+
+def list_prediction_pools(pools_dir: str | Path) -> list[str]:
+    """Scan direct subdirectories that contain at least one dated prediction CSV."""
+    if not pools_dir:
+        return []
+    root = Path(pools_dir).expanduser()
+    if not root.is_dir():
+        return []
+    pools: list[str] = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        if list_prediction_pool_files(root, entry.name):
+            pools.append(entry.name)
+    return pools
+
+
+def resolve_prediction_pool_file(
+    pools_dir: str | Path,
+    pool_name: str,
+    pred_date: Optional[str] = None,
+) -> tuple[str, Optional[Path], list[str]]:
+    """Select the CSV file for a prediction pool and date.
+
+    Returns (resolved_date, resolved_path, available_dates_desc).
+    If `pred_date` is omitted, selects the latest file. If `pred_date` is
+    specified, prefers an exact match, then the latest file <= `pred_date`,
+    and finally falls back to the latest available file.
+    """
+    files = list_prediction_pool_files(pools_dir, pool_name)
+    if not files:
+        return "", None, []
+    available = [d for d, _ in files]
+    if pred_date:
+        by_date = dict(files)
+        if pred_date in by_date:
+            return pred_date, by_date[pred_date], available
+        for d, path in files:
+            if d <= pred_date:
+                return d, path, available
+    latest_date, latest_path = files[0]
+    return latest_date, latest_path, available
+
+
+def _parse_optional_float(value) -> Optional[float]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    return None if not math.isfinite(number) else number
+
+
+def read_prediction_pool_csv(path: Path) -> list[dict]:
+    """Read symbols from a prediction CSV preserving the exact row order."""
+    if not path.is_file():
+        return []
+    rows: list[dict] = []
+    seen: set[str] = set()
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return []
+        field_map = {name.strip().lower(): name for name in reader.fieldnames if name}
+        symbol_col = next(
+            (field_map[key] for key in ("code", "symbol", "instrument", "ts_code") if key in field_map),
+            None,
+        )
+        if not symbol_col:
+            return []
+        name_col = field_map.get("name")
+        industry_col = field_map.get("industry_code")
+        rank_col = field_map.get("rank")
+        score_col = field_map.get("score")
+        action_col = field_map.get("action")
+        for raw in reader:
+            symbol = (raw.get(symbol_col) or "").strip().upper()
+            if not symbol or symbol in seen:
+                continue
+            seen.add(symbol)
+            order = len(rows) + 1
+            rank_val = _parse_optional_float(raw.get(rank_col)) if rank_col else None
+            if rank_val is not None and rank_val.is_integer():
+                rank_out: Optional[int | float] = int(rank_val)
+            else:
+                rank_out = rank_val
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "name": (raw.get(name_col) or "").strip() if name_col else "",
+                    "industry_code": (raw.get(industry_col) or "").strip() if industry_col else "",
+                    "pred_order": order,
+                    "pred_rank": rank_out,
+                    "pred_score": _parse_optional_float(raw.get(score_col)) if score_col else None,
+                    "pred_action": (raw.get(action_col) or "").strip() if action_col else "",
+                }
+            )
+    return rows
+
+
 def get_explorer_markets(region: str) -> tuple[list[str], dict[str, str]]:
     """Discover today's installed pools and label benchmark pools from the same catalog as the index list."""
     try:
@@ -358,6 +569,13 @@ def get_explorer_markets(region: str) -> tuple[list[str], dict[str, str]]:
     labels = {row["pool"]: row["name"] for row in catalog if row["pool"] in markets and row["name"]}
     if catalog and "indices" not in markets:
         markets.insert(1, "indices")
+    pred_root = getattr(config, "prediction_pools_dir", "")
+    if pred_root:
+        for pool_name in list_prediction_pools(pred_root):
+            market_id = f"{PREDICTION_POOL_PREFIX}{pool_name}"
+            if market_id not in markets:
+                markets.append(market_id)
+            labels[market_id] = f"预测 · {pool_name}"
     return markets, labels
 
 

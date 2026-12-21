@@ -16,7 +16,7 @@ export const chipScreenFields: ScreeningField[] = [
 export const chipFieldsFor = (names: string[]) => chipScreenFields.filter(field => names.includes(field.value));
 export const fieldUnit = (field: ScreeningField) => field.unit || (field.percent ? "%" : "");
 export const screeningFields: ScreeningField[] = snapshotSortFields.filter(field =>
-  !["symbol", "name"].includes(field.value) && !chipScreenFields.some(chip => chip.value === field.value));
+  !["symbol", "name", "pred_order"].includes(field.value) && !chipScreenFields.some(chip => chip.value === field.value));
 // Shared with the chart so every visible MA can be used in the screener.
 export const maScreenPeriods = [5, 10, 20, 30, 60, 250, 500];
 export const maScreenFields: ScreeningField[] = maScreenPeriods.map(period => ({

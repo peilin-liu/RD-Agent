@@ -1,4 +1,5 @@
 export const snapshotSortFields = [
+  { value: "pred_order", label: "文件顺序" },
   { value: "symbol", label: "股票代码" },
   { value: "name", label: "股票名称" },
   { value: "pct_chg", label: "涨跌幅", percent: true },
@@ -16,6 +17,7 @@ export const snapshotSortFields = [
   { value: "dv_ratio", label: "股息率", percent: true },
   { value: "dv_ttm", label: "TTM 股息率", percent: true },
   { value: "pred_rank", label: "预测排名" },
+  { value: "pred_score", label: "预测分数" },
 ];
 
 export function snapshotNumber(value: unknown): number | null {

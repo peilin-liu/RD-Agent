@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { marketLabel, marketSelectOptions } from "../src/utils/marketLabels.js";
+import { isPredictionMarket, marketLabel, marketSelectOptions, predictionPoolName } from "../src/utils/marketLabels.js";
 
 test("index names come from the catalog while selection values remain the pool stems", () => {
   const labels = {
@@ -22,4 +22,32 @@ test("older catalogs preserve known labels and new custom pools stay selectable"
     { value: "main_board", label: "主板 · main_board" },
     { value: "custom_pool", label: "custom_pool" },
   ]);
+});
+
+test("prediction pools are grouped separately with clean labels", () => {
+  assert.equal(isPredictionMarket("pred:all_valueback"), true);
+  assert.equal(isPredictionMarket("all"), false);
+  assert.equal(predictionPoolName("pred:csi300_valueback"), "csi300_valueback");
+  assert.equal(marketLabel("pred:all_valueback"), "预测 · all_valueback");
+  assert.deepEqual(
+    marketSelectOptions(["all", "csi300", "pred:all_valueback", "pred:csi300_valueback"], {
+      "pred:all_valueback": "预测 · all_valueback",
+    }),
+    [
+      {
+        label: "预测股票池",
+        options: [
+          { value: "pred:all_valueback", label: "预测 · all_valueback" },
+          { value: "pred:csi300_valueback", label: "预测 · csi300_valueback" },
+        ],
+      },
+      {
+        label: "指数 / 股票池",
+        options: [
+          { value: "all", label: "全部股票 · all" },
+          { value: "csi300", label: "沪深300 · csi300" },
+        ],
+      },
+    ],
+  );
 });

@@ -5,9 +5,19 @@
       <el-select-v2
         v-model="selectedMarket"
         :options="marketOptions"
-        style="width: 200px"
+        style="width: 220px"
         @change="onMarketChange"
       />
+      <template v-if="isPredictionPool">
+        <span class="ms-label" style="margin-left: 12px">预测日期</span>
+        <el-select-v2
+          v-model="selectedPredDate"
+          :options="predDateOptions"
+          placeholder="最新预测"
+          style="width: 145px; margin-left: 4px"
+          @change="fetchData"
+        />
+      </template>
       <span class="ms-label" style="margin-left: 12px">日期</span>
       <el-date-picker
         v-model="selectedDate"
@@ -41,7 +51,7 @@
         @change="onSortChoice"
       />
       <el-button type="primary" @click="fetchData" :loading="loading" style="margin-left: 12px">刷新</el-button>
-      <el-button tag="a" :href="singleHref" type="primary" plain @click.left.exact.prevent="emit('back', selectedMarket)" size="small">← 返回单股</el-button>
+      <el-button tag="a" :href="singleHref" type="primary" plain @click.left.exact.prevent="emit('back', selectedMarket, isPredictionPool ? selectedPredDate : undefined)" size="small">← 返回单股</el-button>
       <span v-if="errorMsg" class="ms-error">{{ errorMsg }}</span>
     </div>
 
@@ -72,14 +82,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, h } from "vue";
 import { getMarkets, getMarketSnapshot } from "@/utils/api";
-import { marketSelectOptions } from "@/utils/marketLabels";
+import { isPredictionMarket, marketSelectOptions } from "@/utils/marketLabels";
 import { useRoute, useRouter } from "vue-router";
 import { formatSnapshotNumber as fmt } from "@/utils/marketSnapshot";
 
 const props = defineProps<{ region: string; latestDate?: string }>();
 const emit = defineEmits<{
   (e: "selectSymbol", sym: string): void;
-  (e: "back", market: string): void;
+  (e: "back", market: string, predDate?: string): void;
 }>();
 
 const route = useRoute();
@@ -87,9 +97,18 @@ const router = useRouter();
 const markets = ref<string[]>([]);
 const marketLabels = ref<Record<string, string>>({});
 const selectedMarket = ref<string>((route.query.market as string) || "csi300");
+const isPredictionPool = computed(() => isPredictionMarket(selectedMarket.value));
+const selectedPredDate = ref<string>(
+  isPredictionMarket(selectedMarket.value) ? String(route.query.pred_date || "") : ""
+);
+const availablePredDates = ref<string[]>([]);
+const predDateOptions = computed(() => availablePredDates.value.map(date => ({ value: date, label: date })));
 const singleHref = computed(() => router.resolve({
   path: route.path,
-  query: { ...route.query, panel: "4", view: "single", market: selectedMarket.value },
+  query: {
+    ...route.query, panel: "4", view: "single", market: selectedMarket.value,
+    pred_date: isPredictionPool.value && selectedPredDate.value ? selectedPredDate.value : undefined,
+  },
 }).href);
 const selectedDate = ref<string>("");
 const selectedIndustry = ref<string>("");
@@ -148,6 +167,13 @@ const fmtRank = (v: any) => {
   return String(n);
 };
 
+const fmtScore = (v: any) => {
+  if (v == null) return "-";
+  const n = Number(v);
+  if (isNaN(n)) return "-";
+  return n.toFixed(4);
+};
+
 // el-table-v2 native sort state: { key, order }. Clicking a sortable column
 // header fires @column-sort with { key, order }. We bind :sort-by to this ref.
 const sortByState = ref<{ key: string; order: "asc" | "desc" }>({ key: "turnover", order: "desc" });
@@ -155,12 +181,15 @@ const sortByState = ref<{ key: string; order: "asc" | "desc" }>({ key: "turnover
 // sortable column keys; order per choice: score sorts descending, rank ascending.
 const sortChoice = ref<string>("turnover");
 const SORT_CHOICES: Record<string, { key: string; order: "asc" | "desc" }> = {
+  pred_order: { key: "pred_order", order: "asc" },
   pred_rank: { key: "pred_rank", order: "asc" },
   pct_chg: { key: "pct_chg", order: "desc" },
   turnover: { key: "turnover", order: "desc" },
 };
 const sortOptions = computed(() => [
-  { label: "按排名", value: "pred_rank" },
+  ...(isPredictionPool.value
+    ? [{ label: "按文件顺序", value: "pred_order" }]
+    : [{ label: "按排名", value: "pred_rank" }]),
   { label: "按涨跌幅", value: "pct_chg" },
   { label: "按换手率", value: "turnover" },
 ]);
@@ -178,11 +207,15 @@ const sortedRows = computed(() => {
   const dir = order === "asc" ? 1 : -1;
   const arr = [...filterred.value];
   arr.sort((a, b) => {
-    const va = a[key], vb = b[key];
+    const va = key === "pred_rank" ? (a.pred_rank ?? a.pred_order) : a[key];
+    const vb = key === "pred_rank" ? (b.pred_rank ?? b.pred_order) : b[key];
     if (va == null && vb == null) return 0;
     if (va == null) return 1;
     if (vb == null) return -1;
-    return (Number(va) - Number(vb)) * dir;
+    const diff = (Number(va) - Number(vb)) * dir;
+    if (diff !== 0) return diff;
+    if (a.pred_order != null && b.pred_order != null) return (Number(a.pred_order) - Number(b.pred_order)) * dir;
+    return 0;
   });
   return arr;
 });
@@ -194,7 +227,18 @@ const columns = computed<any[]>(() => [
   { key: "symbol", title: "Symbol", width: 110, dataKey: "symbol", sortable: true, cellRenderer: ({ cellData }: any) => cellData },
   { key: "name", title: "名称", width: 110, dataKey: "name" },
   ...(predictions.value ? [
-    { key: "pred_rank", title: "排名", width: 90, dataKey: "pred_rank", sortable: true, cellRenderer: ({ cellData }: any) => fmtRank(cellData) },
+    {
+      key: isPredictionPool.value ? "pred_order" : "pred_rank",
+      title: "排名",
+      width: 80,
+      dataKey: isPredictionPool.value ? "pred_order" : "pred_rank",
+      sortable: true,
+      cellRenderer: ({ rowData }: any) => fmtRank(rowData.pred_rank ?? rowData.pred_order),
+    },
+    ...(isPredictionPool.value ? [
+      { key: "pred_score", title: "预测分", width: 85, dataKey: "pred_score", sortable: true, cellRenderer: ({ cellData }: any) => fmtScore(cellData) },
+      { key: "pred_action", title: "信号", width: 70, dataKey: "pred_action", cellRenderer: ({ cellData }: any) => cellData || "-" },
+    ] : []),
   ] : []),
   { key: "industry_code", title: "行业", width: 70, dataKey: "industry_code" },
   { key: "pct_chg", title: "涨跌幅", width: 100, dataKey: "pct_chg",
@@ -218,7 +262,10 @@ const columns = computed<any[]>(() => [
 // auto-loads that symbol.
 function onRowClick({ rowData }: any) {
   if (!rowData || !rowData.symbol) return;
-  const url = `/#/?panel=4&view=single&market=${encodeURIComponent(selectedMarket.value)}&symbol=${encodeURIComponent(rowData.symbol)}`;
+  const predQuery = isPredictionPool.value && selectedPredDate.value
+    ? `&pred_date=${encodeURIComponent(selectedPredDate.value)}`
+    : "";
+  const url = `/#/?panel=4&view=single&market=${encodeURIComponent(selectedMarket.value)}${predQuery}&symbol=${encodeURIComponent(rowData.symbol)}`;
   window.open(url, "_blank");
 }
 
@@ -229,6 +276,10 @@ async function loadMarkets() {
     marketLabels.value = res.labels || {};
     if (markets.value.length && !markets.value.includes(selectedMarket.value)) {
       selectedMarket.value = markets.value[0];
+      if (!isPredictionMarket(selectedMarket.value)) {
+        selectedPredDate.value = "";
+        availablePredDates.value = [];
+      }
     }
   } catch (e: any) {
     errorMsg.value = "Failed to load markets: " + (e?.message || e);
@@ -239,16 +290,32 @@ async function fetchData() {
   loading.value = true;
   errorMsg.value = "";
   try {
-    const res = await getMarketSnapshot(props.region, selectedMarket.value, selectedDate.value || undefined);
+    const res = await getMarketSnapshot(
+      props.region,
+      selectedMarket.value,
+      selectedDate.value || undefined,
+      undefined,
+      false,
+      isPredictionPool.value && selectedPredDate.value ? selectedPredDate.value : undefined
+    );
     rows.value = Array.isArray(res.data) ? res.data : [];
     predictions.value = (res as any).predictions || null;
+    if (isPredictionPool.value && predictions.value) {
+      availablePredDates.value = Array.isArray(predictions.value.available_dates) ? predictions.value.available_dates : [];
+      if (predictions.value.date && predictions.value.date !== selectedPredDate.value) {
+        selectedPredDate.value = predictions.value.date;
+      }
+    } else if (!isPredictionPool.value) {
+      availablePredDates.value = [];
+      selectedPredDate.value = "";
+    }
     if (res.date) selectedDate.value = res.date;
-    // Default sort on market switch: by prediction rank when a score file is
+    // Default sort on market switch: by CSV order/prediction rank when a score file is
     // joined for the selected market, otherwise by turnover. Manual sorts
     // survive date changes / refresh within the same market.
     if (selectedMarket.value !== lastMarket.value) {
       lastMarket.value = selectedMarket.value;
-      sortChoice.value = predictions.value ? "pred_rank" : "turnover";
+      sortChoice.value = predictions.value ? (isPredictionPool.value ? "pred_order" : "pred_rank") : "turnover";
       onSortChoice(sortChoice.value);
     }
   } catch (e: any) {
@@ -260,7 +327,11 @@ async function fetchData() {
   }
 }
 
-function onMarketChange() { fetchData(); }
+function onMarketChange() {
+  selectedPredDate.value = "";
+  availablePredDates.value = [];
+  fetchData();
+}
 
 function resizeTable() {
   const el = document.querySelector(".market-snapshot");

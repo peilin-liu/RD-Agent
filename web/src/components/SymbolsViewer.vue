@@ -27,6 +27,17 @@
           class="market-select"
           @change="onMarketChange"
         />
+        <el-select-v2
+          v-if="isPredictionPool"
+          v-model="selectedPredDate"
+          :options="predDateOptions"
+          :loading="symbolsLoading"
+          filterable
+          placeholder="预测文件日期"
+          aria-label="预测文件日期"
+          class="pred-date-select"
+          @change="onPredDateChange"
+        />
         <el-input v-model="symbolSearch" placeholder="搜索代码或名称" clearable class="symbol-search" aria-label="搜索成分股" />
         <div class="symbol-sort">
           <el-tooltip :content="sortField.label" placement="right" :show-after="200" :hide-after="0" :enterable="false" :disabled="sortMenuOpen">
@@ -54,7 +65,7 @@
           </el-button>
         </div>
         <div class="list-summary">
-          <span>{{ marketLabel(selectedMarket, marketLabels) }}</span>
+          <span :title="listSummaryTitle">{{ marketLabel(selectedMarket, marketLabels) }}</span>
           <span>{{ filteredSymbols.length }} / {{ constituents.length }} 只</span>
         </div>
         <div v-if="symbolsError" class="sidebar-error" role="alert">
@@ -118,6 +129,7 @@
             <span v-if="selectedSymbol" class="stock-code">{{ selectedSymbol }}</span>
             <p class="stock-meta">
               {{ selectedInfo?.industry_name || '日 K 线' }}
+              <span v-if="selectedPredictionSummary"> · {{ selectedPredictionSummary }}</span>
               <span v-if="latestTradingDate"> · 数据截至 {{ latestTradingDate }}</span>
               <span> · {{ adjustmentLabel }}<template v-if="adjustment === 'qfq' && adjustmentAnchorDate">（基准 {{ adjustmentAnchorDate }}）</template></span>
             </p>
@@ -221,9 +233,9 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick, h } from "vue";
 import { getSymbols, getOHLCV, getDataRange, getMarkets, getInstruments, getMarketSnapshot } from "@/utils/api";
-import { marketLabel, marketSelectOptions } from "@/utils/marketLabels";
+import { isPredictionMarket, marketLabel, marketSelectOptions } from "@/utils/marketLabels";
 import { snapshotSortFields, snapshotNumber, formatSnapshotNumber } from "@/utils/marketSnapshot";
-import { chipLayers, chipNumber } from "@/utils/chips";
+import { resolveChipLayers, chipNumber } from "@/utils/chips";
 import type { PriceAdjustment } from "@/utils/api";
 import * as echarts from "echarts";
 import MarketSnapshot from "./MarketSnapshot.vue";
@@ -257,22 +269,53 @@ function onSnapshotSelectSymbol(sym: string) {
   selectedSymbol.value = sym;
   viewMode.value = "single";
 }
-async function onMarketBack(market: string) {
-  if (selectedMarket.value !== market) {
+async function onMarketBack(market: string, predDate?: string) {
+  const marketChanged = selectedMarket.value !== market;
+  const nextPredDate = isPredictionMarket(market) ? (predDate || "") : "";
+  const predDateChanged = isPredictionMarket(market) && nextPredDate !== selectedPredDate.value;
+  if (marketChanged || predDateChanged) {
+    const previous = selectedMarket.value;
     selectedMarket.value = market;
+    lastMarket = market;
+    selectedPredDate.value = nextPredDate;
+    if (marketChanged) {
+      availablePredDates.value = [];
+      syncSortForMarketSwitch(market, previous);
+    }
     await loadConstituents(true);
   }
   viewMode.value = "single";
 }
 
-type SymbolInfo = { symbol: string; name: string; listing_date?: string; industry_name?: string };
+type SymbolInfo = {
+  symbol: string;
+  name: string;
+  listing_date?: string;
+  industry_name?: string;
+  pred_order?: number | null;
+  pred_rank?: number | null;
+  pred_score?: number | null;
+  pred_action?: string;
+};
 const symbols = ref<SymbolInfo[]>([]);
 const constituents = ref<SymbolInfo[]>([]);
+const constituentBySymbol = computed(() => Object.fromEntries(constituents.value.map(item => [item.symbol, item])));
 const symbolsLoading = ref(false);
 const symbolsError = ref("");
 const markets = ref<string[]>([]);
 const marketsLoading = ref(false);
 const selectedMarket = ref<string>((route.query.market as string) || "csi300");
+let lastMarket = selectedMarket.value;
+const isPredictionPool = computed(() => isPredictionMarket(selectedMarket.value));
+const selectedPredDate = ref<string>(
+  isPredictionMarket(selectedMarket.value) ? String(route.query.pred_date || "") : ""
+);
+const availablePredDates = ref<string[]>([]);
+const predDateOptions = computed(() => availablePredDates.value.map(date => ({ value: date, label: `预测 · ${date}` })));
+const listSummaryTitle = computed(() => {
+  const name = marketLabel(selectedMarket.value, marketLabels.value);
+  return isPredictionPool.value && selectedPredDate.value ? `${name} · ${selectedPredDate.value}` : name;
+});
 const symbolSearch = ref("");
 const stockScreen = ref(emptyScreen());
 const screenActive = computed(() => screenCount(stockScreen.value) > 0);
@@ -288,29 +331,78 @@ const metricsLoaded = ref(false);
 const metricsError = ref("");
 const metricsDate = ref("");
 const hasPredictions = ref(false);
-const symbolSort = ref(snapshotSortFields.some(field => field.value === route.query.list_sort)
-  ? String(route.query.list_sort) : "symbol");
-const sortMenuOpen = ref(false);
-function defaultSortOrder(key: string): "asc" | "desc" {
-  return ["symbol", "name", "pred_rank"].includes(key) ? "asc" : "desc";
+function defaultSortForMarket(market: string): string {
+  return isPredictionMarket(market) ? "pred_order" : "symbol";
 }
+function defaultSortOrder(key: string): "asc" | "desc" {
+  return ["pred_order", "symbol", "name", "pred_rank"].includes(key) ? "asc" : "desc";
+}
+const initialSort = (() => {
+  const requested = String(route.query.list_sort || "");
+  if (requested && snapshotSortFields.some(field => field.value === requested)) {
+    if (requested !== "pred_order" || isPredictionMarket(selectedMarket.value)) return requested;
+  }
+  return defaultSortForMarket(selectedMarket.value);
+})();
+const symbolSort = ref(initialSort);
+const sortMenuOpen = ref(false);
 const sortOrder = ref<"asc" | "desc">(route.query.list_order === "asc" || route.query.list_order === "desc"
   ? route.query.list_order : defaultSortOrder(symbolSort.value));
-const symbolSortOptions = computed(() => snapshotSortFields.filter(field =>
-  field.value !== "pred_rank" || hasPredictions.value || symbolSort.value === "pred_rank"));
+function syncSortForMarketSwitch(nextMarket: string, previousMarket?: string) {
+  const nextIsPred = isPredictionMarket(nextMarket);
+  const prevIsPred = isPredictionMarket(previousMarket);
+  if (nextIsPred && !prevIsPred) {
+    symbolSort.value = "pred_order";
+    sortOrder.value = "asc";
+  } else if (!nextIsPred && ["pred_order", "pred_rank", "pred_score"].includes(symbolSort.value)) {
+    symbolSort.value = "symbol";
+    sortOrder.value = "asc";
+  }
+}
+const symbolSortOptions = computed(() => snapshotSortFields.filter(field => {
+  if (field.value === "pred_order") return isPredictionPool.value;
+  if (field.value === "pred_rank") return !isPredictionPool.value && (hasPredictions.value || symbolSort.value === "pred_rank");
+  if (field.value === "pred_score") return isPredictionPool.value || hasPredictions.value || symbolSort.value === "pred_score";
+  return true;
+}));
 const sortField = computed(() => snapshotSortFields.find(field => field.value === symbolSort.value) || snapshotSortFields[0]);
 const showSortValue = computed(() => !["symbol", "name"].includes(symbolSort.value));
 function sortValue(symbol: string, key = symbolSort.value): number | null {
   const row = metricsBySymbol.value[symbol];
-  return snapshotNumber(row?.[key as keyof SnapshotRow]);
+  const metricVal = snapshotNumber(row?.[key as keyof SnapshotRow]);
+  if (metricVal != null) return metricVal;
+  const item = constituentBySymbol.value[symbol];
+  if (key === "pred_order") return snapshotNumber(item?.pred_order);
+  if (key === "pred_rank") return snapshotNumber(item?.pred_rank);
+  if (key === "pred_score") return snapshotNumber(item?.pred_score);
+  return null;
 }
 function sortValueText(symbol: string): string {
-  if (metricsLoading.value && !metricsLoaded.value) return "…";
   const value = sortValue(symbol);
-  if (value == null) return "-";
-  if (symbolSort.value === "pred_rank") return String(value);
+  if (value == null) {
+    return metricsLoading.value && !metricsLoaded.value && !["pred_order", "pred_rank", "pred_score"].includes(symbolSort.value)
+      ? "…" : "-";
+  }
+  if (symbolSort.value === "pred_rank" || symbolSort.value === "pred_order") return `#${value}`;
+  if (symbolSort.value === "pred_score") return value.toFixed(4);
   if (sortField.value.percent) return `${symbolSort.value === "pct_chg" && value > 0 ? "+" : ""}${value.toFixed(2)}%`;
   return formatSnapshotNumber(value);
+}
+function predActionClass(action?: string): string {
+  const upper = (action || "").trim().toUpperCase();
+  if (upper === "BUY") return "pred-action-buy";
+  if (upper === "SELL") return "pred-action-sell";
+  return "pred-action-hold";
+}
+function predictionTooltip(rowData: SymbolInfo): string {
+  const parts: string[] = [];
+  const rank = rowData.pred_rank ?? rowData.pred_order;
+  if (rank != null) parts.push(`排名 #${rank}`);
+  if (rowData.pred_action) parts.push(rowData.pred_action);
+  const score = snapshotNumber(rowData.pred_score);
+  if (score != null) parts.push(`分数 ${score.toFixed(4)}`);
+  if (selectedPredDate.value) parts.push(selectedPredDate.value);
+  return parts.join(" · ");
 }
 function onSymbolSortChange() { sortOrder.value = defaultSortOrder(symbolSort.value); }
 function toggleSortOrder() { sortOrder.value = sortOrder.value === "asc" ? "desc" : "asc"; }
@@ -340,6 +432,20 @@ const filteredSymbols = computed(() => {
 const selectedSymbol = ref<string>((route.query.symbol as string) || "");
 const selectedInfo = computed(() => constituents.value.find(s => s.symbol === selectedSymbol.value)
   || symbols.value.find(s => s.symbol === selectedSymbol.value));
+const selectedPredictionSummary = computed(() => {
+  if (!isPredictionPool.value) return "";
+  const info = selectedInfo.value;
+  if (!info) return "";
+  const rank = info.pred_rank ?? info.pred_order;
+  if (rank == null && !info.pred_action) return "";
+  const parts: string[] = [];
+  if (rank != null) parts.push(`预测 #${rank}`);
+  if (info.pred_action) parts.push(info.pred_action);
+  const score = snapshotNumber(info.pred_score);
+  if (score != null) parts.push(`(${score.toFixed(4)})`);
+  const text = parts.join(" ");
+  return selectedPredDate.value ? `${text} · ${selectedPredDate.value}` : text;
+});
 const selectedInMarket = computed(() => constituents.value.some(s => s.symbol === selectedSymbol.value));
 function isAdjustment(value: unknown): value is PriceAdjustment {
   return value === "none" || value === "qfq" || value === "hfq";
@@ -357,30 +463,50 @@ const marketHref = computed(() => router.resolve({
   path: route.path,
   query: {
     ...route.query, panel: "4", view: "market", market: selectedMarket.value,
+    pred_date: isPredictionPool.value && selectedPredDate.value ? selectedPredDate.value : undefined,
     symbol: selectedSymbol.value || undefined, adjustment: adjustment.value,
   },
 }).href);
-watch([viewMode, selectedMarket, selectedSymbol, adjustment, symbolSort, sortOrder], ([view, market, symbol, priceMode, listSort, listOrder]) => {
+watch([viewMode, selectedMarket, selectedPredDate, selectedSymbol, adjustment, symbolSort, sortOrder], ([view, market, predDate, symbol, priceMode, listSort, listOrder]) => {
+  const defaultSort = defaultSortForMarket(market);
   router.replace({ query: {
-    ...route.query, [VIEW_Q]: view, market, symbol: symbol || undefined, adjustment: priceMode,
-    list_sort: listSort === "symbol" && listOrder === "asc" ? undefined : listSort,
-    list_order: listSort === "symbol" && listOrder === "asc" ? undefined : listOrder,
+    ...route.query, [VIEW_Q]: view, market,
+    pred_date: isPredictionMarket(market) && predDate ? predDate : undefined,
+    symbol: symbol || undefined, adjustment: priceMode,
+    list_sort: listSort === defaultSort && listOrder === "asc" ? undefined : listSort,
+    list_order: listSort === defaultSort && listOrder === "asc" ? undefined : listOrder,
   } });
 });
 function symbolColumns(width: number) {
   return [{
     key: "symbol", dataKey: "symbol", title: "股票", width,
     cellRenderer: ({ rowData }: { rowData: SymbolInfo }) => {
+      const rank = rowData.pred_rank ?? rowData.pred_order;
+      const showPredBadge = isPredictionPool.value && symbolSort.value === "pred_order";
+      const codeText = !showPredBadge && isPredictionPool.value && rank != null
+        ? `${rowData.symbol} · #${rank}`
+        : rowData.symbol;
       const value = sortValue(rowData.symbol);
+      let trailing: any = null;
+      if (showPredBadge) {
+        const score = snapshotNumber(rowData.pred_score);
+        const subLabel = rowData.pred_action || (score != null ? score.toFixed(4) : "");
+        trailing = h("div", { class: "symbol-pred", title: predictionTooltip(rowData) }, [
+          h("span", { class: "pred-rank" }, rank != null ? `#${rank}` : "-"),
+          subLabel ? h("span", { class: ["pred-action", rowData.pred_action ? predActionClass(rowData.pred_action) : ""] }, subLabel) : null,
+        ]);
+      } else if (showSortValue.value) {
+        trailing = h("span", {
+          class: ["symbol-metric", symbolSort.value === "pct_chg" && value != null ? (value > 0 ? "metric-up" : value < 0 ? "metric-down" : "") : ""],
+          title: `${sortField.value.label}: ${value ?? "-"} · ${metricsDate.value || latestTradingDate.value}`,
+        }, sortValueText(rowData.symbol));
+      }
       return h("div", { class: "symbol-item" }, [
         h("div", { class: "symbol-identity" }, [
           h("span", { class: "symbol-name", title: rowData.name || rowData.symbol }, rowData.name || rowData.symbol),
-          h("span", { class: "symbol-code" }, rowData.symbol),
+          h("span", { class: "symbol-code", title: showPredBadge ? undefined : predictionTooltip(rowData) || undefined }, codeText),
         ]),
-        showSortValue.value ? h("span", {
-          class: ["symbol-metric", symbolSort.value === "pct_chg" && value != null ? (value > 0 ? "metric-up" : value < 0 ? "metric-down" : "") : ""],
-          title: `${sortField.value.label}: ${value ?? "-"} · ${metricsDate.value || latestTradingDate.value}`,
-        }, sortValueText(rowData.symbol)) : null,
+        trailing,
       ]);
     },
   }];
@@ -469,12 +595,13 @@ const rawData = ref<Record<string, any>[]>([]);
 // displayed slice (date >= userStart); `rawDataFull` is used only for MA calc.
 const rawDataFull = ref<Record<string, any>[]>([]);
 const unformedMA = computed(() => maPeriods.filter(p => enabledMA.value.has(p) && rawDataFull.value.length < p));
-const chipFields = ref<string[]>([]);
+const chipPriceFields = ref<string[]>([]);
+const chipRateFields = ref<string[]>([]);
+const chipFields = computed(() => [...chipPriceFields.value, ...chipRateFields.value]);
 const enabledChips = ref<Set<string>>(new Set());
 let chipDefaultsApplied = false;
-const availableChipLayers = computed(() => chipLayers.filter(layer => layer.fields.every(field => chipFields.value.includes(field))));
+const availableChipLayers = computed(() => resolveChipLayers(chipPriceFields.value, chipRateFields.value));
 const hasChipData = computed(() => rawData.value.some(row => chipFields.value.some(field => chipNumber(row[field]) != null)));
-const showWinnerRate = computed(() => enabledChips.value.has("winner_rate") && rawData.value.some(row => chipNumber(row.winner_rate) != null));
 const userStart = ref<string>("");
 const chartDom = ref<HTMLElement | null>(null);
 let chartInstance: echarts.ECharts | null = null;
@@ -573,6 +700,8 @@ watch(() => props.region, async () => {
   constituentsRequest++;
   resetMetrics();
   selectedSymbol.value = "";
+  selectedPredDate.value = "";
+  availablePredDates.value = [];
   constituents.value = [];
   rawData.value = [];
   rawDataFull.value = [];
@@ -585,7 +714,8 @@ watch(() => props.region, async () => {
   enabledPit.value = new Set();
   defaultsApplied.value = false;
   chipDefaultsApplied = false;
-  chipFields.value = [];
+  chipPriceFields.value = [];
+  chipRateFields.value = [];
   enabledChips.value = new Set();
   if (chartInstance) { chartInstance.dispose(); chartInstance = null; }
   loadSymbols();
@@ -613,7 +743,16 @@ async function loadMarkets() {
     if (!Array.isArray(res?.markets)) throw apiError(res, "无法加载指数列表");
     markets.value = res.markets;
     marketLabels.value = res.labels || {};
-    if (!markets.value.includes(selectedMarket.value)) selectedMarket.value = markets.value[0] || "all";
+    if (!markets.value.includes(selectedMarket.value)) {
+      const previous = selectedMarket.value;
+      selectedMarket.value = markets.value[0] || "all";
+      lastMarket = selectedMarket.value;
+      if (!isPredictionMarket(selectedMarket.value)) {
+        selectedPredDate.value = "";
+        availablePredDates.value = [];
+      }
+      syncSortForMarketSwitch(selectedMarket.value, previous);
+    }
   } catch (error: any) {
     markets.value = [];
     marketLabels.value = {};
@@ -621,7 +760,7 @@ async function loadMarkets() {
   } finally { marketsLoading.value = false; }
 }
 
-async function loadConstituents(preserveSelection = false) {
+async function loadConstituents(preserveSelection = false, refreshMetrics = false) {
   const request = ++constituentsRequest;
   chartRequest++;
   dataLoading.value = false;
@@ -636,16 +775,29 @@ async function loadConstituents(preserveSelection = false) {
     chartInstance?.clear();
   }
   try {
-    const res = await getInstruments(props.region, selectedMarket.value);
+    const res = await getInstruments(
+      props.region,
+      selectedMarket.value,
+      isPredictionPool.value && selectedPredDate.value ? selectedPredDate.value : undefined
+    );
     if (request !== constituentsRequest) return;
     if (!Array.isArray(res?.instruments)) throw apiError(res, "无法加载成分股");
     constituents.value = res.instruments;
+    if (isPredictionPool.value && res.prediction_pool) {
+      availablePredDates.value = Array.isArray(res.prediction_pool.available_dates) ? res.prediction_pool.available_dates : [];
+      if (res.prediction_pool.date && res.prediction_pool.date !== selectedPredDate.value) {
+        selectedPredDate.value = res.prediction_pool.date;
+      }
+    } else if (!isPredictionPool.value) {
+      availablePredDates.value = [];
+      selectedPredDate.value = "";
+    }
     if ((!preserveSelection && !selectedInMarket.value) || !selectedSymbol.value) {
       selectedSymbol.value = constituents.value[0]?.symbol || "";
     }
     if (viewMode.value === "single") {
       fetchData();
-      loadMetrics(request);
+      loadMetrics(request, refreshMetrics);
     }
   } catch (error: any) {
     if (request !== constituentsRequest) return;
@@ -672,7 +824,14 @@ async function loadMetrics(request = constituentsRequest, refresh = false) {
   metricsLoading.value = true;
   metricsError.value = "";
   try {
-    const response = await getMarketSnapshot(props.region, selectedMarket.value, screeningDate.value || undefined, adjustment.value, refresh);
+    const response = await getMarketSnapshot(
+      props.region,
+      selectedMarket.value,
+      screeningDate.value || undefined,
+      adjustment.value,
+      refresh,
+      isPredictionPool.value && selectedPredDate.value ? selectedPredDate.value : undefined
+    );
     if (!isCurrent()) return;
     if (!Array.isArray(response?.data)) throw apiError(response, "无法加载选股及排序指标");
     if (!response.screening) throw new Error("选股指标服务尚未更新，请重新加载后端服务后重试。");
@@ -690,7 +849,17 @@ async function loadMetrics(request = constituentsRequest, refresh = false) {
   }
 }
 
-function onMarketChange() { loadConstituents(); }
+function onMarketChange() {
+  const previous = lastMarket;
+  lastMarket = selectedMarket.value;
+  selectedPredDate.value = "";
+  availablePredDates.value = [];
+  syncSortForMarketSwitch(selectedMarket.value, previous);
+  loadConstituents();
+}
+function onPredDateChange() {
+  loadConstituents();
+}
 async function retrySymbols() {
   await loadMarkets();
   if (!symbolsError.value) await loadConstituents(true);
@@ -701,6 +870,10 @@ function onDateChange() {
   if (selectedSymbol.value) fetchData();
 }
 function refreshData() {
+  if (isPredictionPool.value) {
+    loadConstituents(true, true);
+    return;
+  }
   fetchData();
   // Keep an ongoing calculation instead of invalidating and starting it again.
   if (metricsLoading.value) return;
@@ -751,7 +924,8 @@ async function fetchData() {
     rawDataFull.value = normalized;
     // Displayed slice: only dates within the user's selected [start, end] window.
     rawData.value = normalized.filter((r) => r.date >= start && r.date <= end);
-    chipFields.value = [...(res.chips?.price_fields || []), ...(res.chips?.rate_fields || [])];
+    chipPriceFields.value = res.chips?.price_fields || [];
+    chipRateFields.value = res.chips?.rate_fields || [];
     if (!chipDefaultsApplied) {
       enabledChips.value = new Set(res.chips?.default_layers || []);
       chipDefaultsApplied = true;
@@ -891,9 +1065,9 @@ function renderChart() {
   });
 
   // Cost lines and shaded intervals use the SAME price axis as candlesticks.
-  // Draw the wide band first so the narrower 70% band remains visible.
+  // Draw bands behind lines (and the wide 90% band first) so narrower bands & lines remain visible.
   const costLayers = [...selectedChipLayers].filter(layer => !layer.rate).sort((a, b) =>
-    (a.key === "band_90" ? -1 : b.key === "band_90" ? 1 : 0));
+    (a.key === "band_90" ? -1 : b.key === "band_90" ? 1 : (a.band ? -1 : b.band ? 1 : 0)));
   costLayers.forEach(layer => {
     if (layer.band) {
       const [lower, upper] = layer.band;
@@ -910,14 +1084,18 @@ function renderChart() {
       series.push({
         name: layer.label, type: "line", data: bounds.map(pair => pair[1]),
         stack: layer.key, xAxisIndex: 0, yAxisIndex: 0, symbol: "none",
-        lineStyle: { opacity: 0 }, areaStyle: { color: layer.color, opacity: layer.key === "band_70" ? 0.13 : 0.06 },
+        lineStyle: { opacity: 0 }, areaStyle: { color: layer.color, opacity: layer.bandOpacity ?? (layer.key === "band_70" ? 0.13 : 0.06) },
         silent: true, tooltip: { show: false }, connectNulls: false, z: 0,
       } as any);
     } else {
       series.push({
         name: layer.label, type: "line", data: rawData.value.map(row => chipNumber(row[layer.key])),
         xAxisIndex: 0, yAxisIndex: 0, symbol: "none", connectNulls: false,
-        lineStyle: { color: layer.color, width: layer.key === "weight_avg" ? 2.2 : 1.2, type: layer.key === "weight_avg" ? "solid" : "dashed" },
+        lineStyle: {
+          color: layer.color,
+          width: layer.lineWidth ?? (layer.key === "weight_avg" ? 2.2 : 1.2),
+          type: layer.lineType ?? (layer.key === "weight_avg" ? "solid" : "dashed"),
+        },
         itemStyle: { color: layer.color }, z: 4,
       } as any);
     }
@@ -975,18 +1153,28 @@ function renderChart() {
   lowerAll.forEach((_, idx) => {
     if (idx > 0) yAxis.push({ gridIndex: 1, scale: true, splitNumber: 2, splitLine: { show: false } });
   });
-  // Keep the percentage scale independent without taking space for another axis.
-  if (showWinnerRate.value) {
-    const layer = chipLayers.find(layer => layer.key === "winner_rate")!;
+  // Keep all percentage chip layers (winner_rate, cyq_s_winner_rate, cyq_f_winner_rate, etc.)
+  // on one shared 0-100 scale without taking space for extra axes.
+  const selectedRateLayers = selectedChipLayers.filter(
+    layer => layer.rate && rawData.value.some(row => chipNumber(row[layer.key]) != null)
+  );
+  if (selectedRateLayers.length) {
     const axis = yAxis.length;
     yAxis.push({
       gridIndex: 1, show: false, min: 0, max: 100,
     });
-    series.push({
-      name: layer.label, type: "line", data: rawData.value.map(row => chipNumber(row.winner_rate)),
-      xAxisIndex: 1, yAxisIndex: axis, symbol: "none", connectNulls: false,
-      lineStyle: { color: layer.color, width: 1.5 }, itemStyle: { color: layer.color },
-    } as any);
+    selectedRateLayers.forEach(layer => {
+      series.push({
+        name: layer.label, type: "line", data: rawData.value.map(row => chipNumber(row[layer.key])),
+        xAxisIndex: 1, yAxisIndex: axis, symbol: "none", connectNulls: false,
+        lineStyle: {
+          color: layer.color,
+          width: layer.lineWidth ?? 1.5,
+          type: layer.lineType ?? "solid",
+        },
+        itemStyle: { color: layer.color },
+      } as any);
+    });
   }
   const linkedAxes = [0, 1];
 
@@ -1073,7 +1261,7 @@ function renderChart() {
 .sidebar-heading h2, .stock-title h2, .settings-heading h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.5; }
 .region-badge { background: #f0f4ff; color: #5369bb; padding: 3px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; }
 .control-label { color: #7b8495; font-size: 12px; white-space: nowrap; }
-.market-select, .symbol-search { width: calc(100% - 24px) !important; margin: 0 12px 12px; }
+.market-select, .pred-date-select, .symbol-search { width: calc(100% - 24px) !important; margin: 0 12px 10px; }
 .symbol-sort { display: grid; grid-template-columns: minmax(0, 1fr) 52px; gap: 6px; margin: 0 12px 12px; }
 .symbol-sort-select { width: 100%; min-width: 0; }
 .sort-option-label { display: block; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1093,6 +1281,12 @@ function renderChart() {
 .symbol-list :deep(.symbol-name) { color: #303b51; font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .symbol-list :deep(.symbol-code) { color: #8b93a3; font-size: 12px; font-variant-numeric: tabular-nums; }
 .symbol-list :deep(.symbol-metric) { flex-shrink: 0; max-width: 76px; color: #535d70; font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.symbol-list :deep(.symbol-pred) { flex-shrink: 0; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; text-align: right; font-variant-numeric: tabular-nums; }
+.symbol-list :deep(.pred-rank) { color: #535d70; font-size: 12px; font-weight: 600; line-height: 1.2; }
+.symbol-list :deep(.pred-action) { font-size: 10px; font-weight: 600; line-height: 1.2; padding: 1px 5px; border-radius: 4px; color: #7b8495; background: #f3f5f8; }
+.symbol-list :deep(.pred-action-buy) { color: #d93025; background: #fff1f0; }
+.symbol-list :deep(.pred-action-sell) { color: #14b143; background: #f0faf3; }
+.symbol-list :deep(.pred-action-hold) { color: #7b8495; background: #f3f5f8; }
 .symbol-list :deep(.metric-up) { color: #ef232a; }
 .symbol-list :deep(.metric-down) { color: #14b143; }
 .symbol-list :deep(.selected .symbol-name) { color: #3e5db3; }

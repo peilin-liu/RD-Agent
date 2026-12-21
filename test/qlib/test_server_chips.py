@@ -86,6 +86,41 @@ class ChipOverlayTests(unittest.TestCase):
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[1], results[2])
 
+    def test_nominal_stored_chips_align_with_ohlc_in_all_modes(self):
+        self.provider.chips["price_adjustment"] = "none"
+        self.provider.chips["price_fields"] = {
+            "weight_avg": "$weight_avg/$factor",
+            "cost_15pct": "$cost_15pct/$factor",
+            "cost_85pct": "$cost_85pct/$factor",
+        }
+        # Nominal cost expressions mirror ohlcv_fields ($close/$factor = [100, 50, nan]).
+        self.prices.frame["$weight_avg/$factor"] = [100.0, 50.0, float("nan")]
+        self.prices.frame["$cost_15pct/$factor"] = [80.0, 40.0, float("nan")]
+        self.prices.frame["$cost_85pct/$factor"] = [120.0, 60.0, float("nan")]
+        screening_results = []
+        for mode, expected_close in [
+            ("none", [100.0, 50.0]),
+            ("qfq", [50.0, 50.0]),
+            ("hfq", [200.0, 200.0]),
+        ]:
+            with self.subTest(mode=mode):
+                payload, rows = self.prices.records(adjustment=mode)
+                self.assertEqual(payload["chips"]["source_adjustment"], "none")
+                self.assertEqual(payload["chips"]["adjustment"], mode)
+                self.assertEqual([row["close"] for row in rows], expected_close)
+                self.assertEqual([row["weight_avg"] for row in rows], expected_close)
+                self.assertEqual([row["cost_15pct"] for row in rows], [p * 0.8 for p in expected_close])
+                self.assertEqual([row["cost_85pct"] for row in rows], [p * 1.2 for p in expected_close])
+                self.assertEqual([row["winner_rate"] for row in rows], [0.0, 57.0])
+                self.assertNotIn("$factor", payload["columns"])
+                self.assertNotIn("$factor*$adjclose/$close", payload["columns"])
+                snap = self.provider.chip_snapshot_metrics(["000001.SZ"], "2026-01-02", mode)["000001.SZ"]
+                self.assertAlmostEqual(snap["chip_avg_cost_bias"], 0.0)
+                self.assertAlmostEqual(snap["chip_band_70_position"], 50.0)
+                screening_results.append(snap)
+        self.assertEqual(screening_results[0], screening_results[1])
+        self.assertEqual(screening_results[1], screening_results[2])
+
 
 class ChipScreeningTests(unittest.TestCase):
     def test_band_positions_and_bias_allow_negative_and_above_100_values(self):
