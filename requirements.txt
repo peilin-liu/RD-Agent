@@ -84,3 +84,6 @@ datasets
 
 # DuckDuckGo search
 duckduckgo-search
+
+# Tongdaxin real-time market data
+eltdx

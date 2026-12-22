@@ -15,7 +15,7 @@
         v-else-if="!showPlayground && showPanel >= 4"
         class="nav-highlight-name"
       >
-        {{ showPanel == 5 ? 'Training Experiments' : 'Data Explorer' }}
+        {{ showPanel == 6 ? 'Settings' : showPanel == 5 ? 'Training Experiments' : 'Data Explorer' }}
       </span>
       <span
         v-else
@@ -39,13 +39,50 @@
         <el-select v-model="currentRegion" @change="onRegionChange" size="small" style="width: 90px">
           <el-option v-for="r in regionList" :key="r" :label="r.toUpperCase()" :value="r" />
         </el-select>
-        <el-tooltip content="重新加载该 Region 的 Qlib 数据（每日数据更新后使用）" placement="bottom">
+        <el-tooltip content="重新加载该 Region 的 Qlib 数据（每日数据更新后使用，同时清除内存实时叠加）" placement="bottom">
           <el-button
             size="small"
             :icon="Refresh"
             :loading="qlibReloading"
             @click="onReloadQlib"
           />
+        </el-tooltip>
+        <el-tooltip
+          :content="currentRegion === 'cn' ? '从通达信多主站轮换拉取当日实时行情与多尺度筹码（仅驻留内存、不落盘）' : '实时行情当前仅支持 CN 市场'"
+          placement="bottom"
+        >
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            class="realtime-btn"
+            :icon="DataLine"
+            :loading="qlibRealtimeLoading"
+            :disabled="currentRegion !== 'cn'"
+            @click="onFetchRealtimeQlib"
+          >
+            获取实时行情
+          </el-button>
+        </el-tooltip>
+        <el-tag
+          v-if="realtimeMeta?.active && currentRegion === 'cn'"
+          size="small"
+          type="success"
+          effect="light"
+          class="realtime-tag"
+        >
+          实时 {{ realtimeMeta.trade_date }} {{ realtimeMeta.quote_time || "" }}
+        </el-tag>
+        <el-tooltip content="查看 RD-Agent 系统配置与探测通达信行情服务器" placement="bottom">
+          <el-button
+            size="small"
+            class="settings-btn"
+            :type="!showPlayground && showPanel === 6 ? 'primary' : ''"
+            :icon="Setting"
+            @click="openSettingsPanel"
+          >
+            设置
+          </el-button>
         </el-tooltip>
       </div>
     </div>
@@ -458,10 +495,13 @@
         </div>
       </div>
       <div class="main-content data-explorer-content" v-show="showPanel == 4">
-        <SymbolsViewer :region="currentRegion" :key="symbolsViewerKey" />
+        <SymbolsViewer :region="currentRegion" :realtimeTick="realtimeTick" :key="symbolsViewerKey" />
       </div>
       <div class="main-content data-explorer-content" v-if="showPanel == 5">
         <TrainExperiments />
+      </div>
+      <div class="main-content data-explorer-content" v-if="showPanel == 6">
+        <SettingsViewer />
       </div>
     </div>
     <div class="playground-shell" v-if="showPlayground">
@@ -478,12 +518,13 @@
 <script setup>
 import { computed, ref, watch, reactive, onMounted, onUnmounted, nextTick } from "vue";
 import { ElMessage } from "element-plus";
-import { Refresh } from "@element-plus/icons-vue";
-import { getHistoryTraceIds, uploadFile, getRegions, getMarkets, getBenchmarks, setRegion, getScenarioInfo, getDataRange, reloadQlib } from "../utils/api";
+import { Refresh, DataLine, Setting } from "@element-plus/icons-vue";
+import { getHistoryTraceIds, uploadFile, getRegions, getMarkets, getBenchmarks, setRegion, getScenarioInfo, getDataRange, reloadQlib, fetchRealtimeQlib } from "../utils/api";
 import selectComponent from "../components/select-component.vue";
 import smSelectComponent from "../components/sm-select-component.vue";
 import SymbolsViewer from "../components/SymbolsViewer.vue";
 import TrainExperiments from "../components/TrainExperiments.vue";
+import SettingsViewer from "../components/SettingsViewer.vue";
 import loadingSvg from "../components/loading-dot.vue";
 import markdown from "../components/markdown.vue";
 import { defineAsyncComponent } from "vue";
@@ -848,6 +889,7 @@ async function refreshDataDescriptions() {
       ranges?.regions?.[currentRegion.value] ||
       ranges?.regions?.["cn"] ||
       null;
+    realtimeMeta.value = ranges?.regions?.[currentRegion.value]?.realtime || null;
     const lists = [continuousScenarioList, guidedScenarioList];
     for (const list of lists) {
       for (const sc of list) {
@@ -912,6 +954,9 @@ function onRegionChange(val) {
 }
 
 const qlibReloading = ref(false);
+const qlibRealtimeLoading = ref(false);
+const realtimeMeta = ref(null);
+const realtimeTick = ref(0);
 const symbolsViewerKey = ref(0);
 async function onReloadQlib() {
   if (!currentRegion.value) return;
@@ -921,6 +966,7 @@ async function onReloadQlib() {
     const res = await reloadQlib(currentRegion.value);
     if (res && res.status === "success") {
       const dr = res.data_range || {};
+      realtimeMeta.value = res.realtime || null;
       ElMessage.success(
         `Region ${currentRegion.value.toUpperCase()} 已重新加载 (数据范围: ${dr.start || "?"} ~ ${dr.end || "?"}, 标的 ${res.symbols_count ?? 0})`
       );
@@ -937,8 +983,45 @@ async function onReloadQlib() {
   }
 }
 
+async function onFetchRealtimeQlib() {
+  if (!currentRegion.value || currentRegion.value !== "cn") return;
+  if (qlibRealtimeLoading.value) return;
+  qlibRealtimeLoading.value = true;
+  try {
+    const res = await fetchRealtimeQlib(currentRegion.value);
+    const errPayload = res?.data || res;
+    if (res && res.status === "success") {
+      realtimeMeta.value = res.realtime || {
+        active: true,
+        trade_date: res.trade_date,
+        quote_time: res.quote_time,
+      };
+      ElMessage.success(
+        `已加载通达信实时行情（${res.trade_date} ${res.quote_time || ""}，股票 ${res.stocks_count ?? 0} 只 / 指数 ${res.indices_count ?? 0} 个，轮换 ${res.servers_used_count ?? 0}/${res.healthy_servers_total ?? 0} 主站，耗时 ${res.elapsed_sec ?? "?"}s，仅驻留内存）`
+      );
+      await refreshDataDescriptions();
+      realtimeTick.value += 1;
+    } else if (res && res.status === "up_to_date") {
+      realtimeMeta.value = res.realtime || { active: false };
+      ElMessage.info(res.message || "本地 Qlib 数据已包含最新交易日，无需叠加实时行情");
+      await refreshDataDescriptions();
+    } else {
+      throw new Error(errPayload?.error || "实时行情拉取失败");
+    }
+  } catch (e) {
+    ElMessage.error(`获取实时行情失败: ${e?.message || e}`);
+  } finally {
+    qlibRealtimeLoading.value = false;
+  }
+}
+
 function openDataExplorer() {
   showPanel.value = 4;
+}
+
+function openSettingsPanel() {
+  showPlayground.value = false;
+  showPanel.value = 6;
 }
 
 const historyScenarioList = ref([]);
@@ -1430,6 +1513,14 @@ onMounted(async () => {
 	      .el-button {
 	        margin-left: 2px;
 	        padding: 7px 8px;
+	      }
+	      .realtime-btn,
+	      .settings-btn {
+	        padding: 7px 10px;
+	      }
+	      .realtime-tag {
+	        margin-left: 2px;
+	        font-variant-numeric: tabular-nums;
 	      }
 	    }
   }

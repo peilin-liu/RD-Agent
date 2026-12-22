@@ -49,6 +49,7 @@ declare module 'vue' {
     RouterView: typeof import('vue-router')['RouterView']
     SaveImage: typeof import('./src/components/saveImage.vue')['default']
     SelectComponent: typeof import('./src/components/select-component.vue')['default']
+    SettingsViewer: typeof import('./src/components/SettingsViewer.vue')['default']
     SmSelectComponent: typeof import('./src/components/sm-select-component.vue')['default']
     StepComponent: typeof import('./src/components/step-component.vue')['default']
     StockScreener: typeof import('./src/components/StockScreener.vue')['default']

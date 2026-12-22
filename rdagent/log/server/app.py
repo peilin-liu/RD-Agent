@@ -6,8 +6,9 @@ import threading
 import csv
 import traceback
 from urllib.parse import quote as url_quote
-from collections import defaultdict
-from contextlib import redirect_stderr, redirect_stdout
+from collections import OrderedDict, defaultdict
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from multiprocessing import Process, Queue
 from pathlib import Path
@@ -987,7 +988,32 @@ def _load_predictions(
         return data
 
 
+_PINNED_PROVIDER_VIEWS: ContextVar[tuple[tuple[int, object], ...]] = ContextVar(
+    "rdagent_pinned_provider_views", default=()
+)
+_qlib_runtime_lock = threading.RLock()
+_qlib_active_state: tuple[str, int] | None = None
+
+
+@contextmanager
+def _pin_provider_view(provider):
+    """Pin an immutable ``RealtimePublishedView`` for the duration of a request if ``provider`` is real."""
+    if isinstance(provider, QlibDataProvider):
+        with provider.pin_current_view() as view:
+            yield view
+    else:
+        yield None
+
+
 class QlibDataProvider:
+    _realtime_overlay = None
+    _published_view = None
+    _disk_baseline_cache = None
+    _realtime_lock = None
+    _baseline_lock = None
+    _view_lock = None
+    _disk_batch_cache = None
+
     def __init__(self, region: str):
         from rdagent.core.region_config import get_region_config
         from rdagent.log.server.screening import ScreeningSnapshotCache
@@ -1007,10 +1033,21 @@ class QlibDataProvider:
         self._price_anchor_cache: dict[tuple[str, str], dict] = {}
         self._prediction_pool_cache: dict[str, tuple[tuple[int, int], list[dict]]] = {}
         self._screening_cache = ScreeningSnapshotCache()
+        self._realtime_overlay = None
+        self._published_view = None
+        self._disk_baseline_cache = None
+        self._realtime_lock = threading.Lock()
+        self._baseline_lock = threading.Lock()
+        self._view_lock = threading.Lock()
+        self._disk_batch_cache: OrderedDict[tuple, pd.DataFrame] = OrderedDict()
+        self._disk_batch_lock = threading.Lock()
         self._symbols: list[dict] = []
         self._verify_data_dir()
         self._init_qlib()
         self._load_symbols()
+        self.current_view()
+        if self.region == "cn":
+            self._start_realtime_prewarm()
 
     def _verify_data_dir(self) -> None:
         p = Path(self.provider_uri)
@@ -1019,31 +1056,304 @@ class QlibDataProvider:
         if not (p / "calendars" / "day.txt").exists():
             raise ValueError(f"Calendar not found: {p / 'calendars' / 'day.txt'}")
 
-    @property
-    def data_range(self) -> tuple[str, str]:
-        """Return (first_date, last_date) from calendars/day.txt."""
+    def _read_disk_calendar_state(self) -> tuple[str, str, int]:
         cal = Path(self.provider_uri) / "calendars" / "day.txt"
         if not cal.exists():
-            return ("", "")
-        with open(cal, encoding="utf-8") as f:
-            lines = [ln.strip() for ln in f if ln.strip()]
+            return ("", "", 0)
+        try:
+            mtime_ns = cal.stat().st_mtime_ns
+            with open(cal, encoding="utf-8") as f:
+                lines = [ln.strip() for ln in f if ln.strip()]
+        except OSError:
+            return ("", "", 0)
         if not lines:
-            return ("", "")
-        return (lines[0], lines[-1])
+            return ("", "", mtime_ns)
+        return (lines[0], lines[-1], mtime_ns)
+
+    @property
+    def disk_data_range(self) -> tuple[str, str]:
+        """Return (first_date, last_date) strictly from disk calendars/day.txt."""
+        first, last, _ = self._read_disk_calendar_state()
+        return (first, last)
+
+    def current_view(self):
+        """Return the request-pinned or latest atomically published ``RealtimePublishedView``."""
+        for pid, pinned in _PINNED_PROVIDER_VIEWS.get():
+            if pid == id(self):
+                return pinned
+
+        from rdagent.log.server.realtime import build_published_view
+
+        disk_start, disk_end, cal_mtime = self._read_disk_calendar_state()
+        direct_ov = getattr(self, "_realtime_overlay", None)
+        view = getattr(self, "_published_view", None)
+        if (
+            view is not None
+            and view.cal_mtime_ns == cal_mtime
+            and view.disk_end == disk_end
+            and view.overlay is direct_ov
+        ):
+            return view
+
+        v_lock = getattr(self, "_view_lock", None)
+        if v_lock is None:
+            v_lock = threading.Lock()
+            self._view_lock = v_lock
+
+        with v_lock:
+            view = getattr(self, "_published_view", None)
+            direct_ov = getattr(self, "_realtime_overlay", None)
+            if (
+                view is not None
+                and view.cal_mtime_ns == cal_mtime
+                and view.disk_end == disk_end
+                and view.overlay is direct_ov
+            ):
+                return view
+            next_gen = (view.generation + 1) if view is not None else 1
+            new_view = build_published_view(
+                generation=next_gen,
+                disk_start=disk_start,
+                disk_end=disk_end,
+                cal_mtime_ns=cal_mtime,
+                overlay=direct_ov,
+            )
+            legacy_anchors = getattr(self, "_price_anchor_cache", None)
+            if legacy_anchors and view is None:
+                new_view.anchor_store.put_many(legacy_anchors)
+            legacy_screen = getattr(self, "_screening_cache", None)
+            if legacy_screen is not None and view is None and direct_ov is None:
+                object.__setattr__(new_view, "screening_cache", legacy_screen)
+            self._published_view = new_view
+            return new_view
+
+    @contextmanager
+    def pin_current_view(self):
+        """Pin the current ``RealtimePublishedView`` in ``ContextVar`` so all nested calls see one version."""
+        view = self.current_view()
+        prev = _PINNED_PROVIDER_VIEWS.get()
+        if any(pid == id(self) for pid, _ in prev):
+            yield view
+            return
+        token = _PINNED_PROVIDER_VIEWS.set((*prev, (id(self), view)))
+        try:
+            yield view
+        finally:
+            _PINNED_PROVIDER_VIEWS.reset(token)
+
+    def publish_realtime_overlay(self, overlay):
+        """Atomically publish a new ``RealtimeMemoryOverlay`` together with fresh anchors and screening cache."""
+        from rdagent.log.server.realtime import build_published_view
+
+        v_lock = getattr(self, "_view_lock", None)
+        if v_lock is None:
+            v_lock = threading.Lock()
+            self._view_lock = v_lock
+
+        disk_start, disk_end, cal_mtime = self._read_disk_calendar_state()
+        with v_lock:
+            prev_view = getattr(self, "_published_view", None)
+            next_gen = (prev_view.generation + 1) if prev_view is not None else 1
+            new_view = build_published_view(
+                generation=next_gen,
+                disk_start=disk_start,
+                disk_end=disk_end,
+                cal_mtime_ns=cal_mtime,
+                overlay=overlay,
+            )
+            self._realtime_overlay = overlay
+            self._published_view = new_view
+            return new_view
+
+    def _active_realtime_overlay(self, disk_end: str | None = None):
+        view = self.current_view()
+        ov = view.active_overlay
+        if ov is None:
+            return None
+        if disk_end is not None and disk_end and ov.trade_date <= disk_end:
+            return None
+        return ov
+
+    @property
+    def data_range(self) -> tuple[str, str]:
+        """Return (first_date, last_date) from the atomically published market view."""
+        return self.current_view().data_range
+
+    @property
+    def realtime_status(self) -> dict:
+        return self.current_view().status_dict
+
+    def _realtime_universe_and_exprs(self) -> tuple[list[str], set[str], list[str]]:
+        chips_cfg = getattr(self, "chips", {}) or {}
+        configured_exprs = list(
+            dict.fromkeys(
+                list((self.ohlcv_fields or {}).values())
+                + list((self.tech_fields or {}).values())
+                + list((self.pit_factors or {}).values())
+                + list((chips_cfg.get("price_fields") or {}).values())
+                + list((chips_cfg.get("rate_fields") or {}).values())
+            )
+        )
+        all_inst = self._read_instruments("all")
+        sym_set = {r["symbol"].upper() for r in all_inst if r.get("symbol")}
+        if not sym_set:
+            for r in getattr(self, "_symbols", []) or []:
+                if r.get("symbol") and not r.get("delist_date"):
+                    sym_set.add(str(r["symbol"]).upper())
+        index_syms = self._benchmark_index_symbols()
+        sym_set |= index_syms
+        return sorted(sym_set), index_syms, configured_exprs
+
+    def _benchmark_index_symbols(self) -> set[str]:
+        cached = getattr(self, "_cached_benchmark_index_syms", None)
+        if cached is not None:
+            return cached
+        idx_syms: set[str] = set()
+        symbols_path = getattr(self, "symbols_path", "")
+        region = getattr(self, "region", "")
+        if symbols_path and region:
+            cat_path = benchmark_catalog_path(symbols_path, region)
+            if cat_path.is_file():
+                for row in read_benchmark_instruments(cat_path):
+                    if row.get("symbol"):
+                        idx_syms.add(str(row["symbol"]).upper())
+        self._cached_benchmark_index_syms = idx_syms
+        return idx_syms
+
+    def _ensure_disk_baseline(self):
+        from rdagent.log.server.realtime import load_disk_baseline_snapshot
+
+        b_lock = getattr(self, "_baseline_lock", None)
+        if b_lock is None:
+            b_lock = threading.Lock()
+            self._baseline_lock = b_lock
+
+        mkt_dir = Path(self.provider_uri).resolve()
+        cal_file = mkt_dir / "calendars" / "day.txt"
+        cal_mtime = cal_file.stat().st_mtime_ns
+        data_root = mkt_dir.parents[2] if len(mkt_dir.parents) >= 3 else mkt_dir
+        ckpt_dir = data_root / "state" / "cyq_daily" / self.region.lower()
+        ckpt_mtime = ckpt_dir.stat().st_mtime_ns if ckpt_dir.is_dir() else 0
+        cached = getattr(self, "_disk_baseline_cache", None)
+        if (
+            cached is not None
+            and cached.day_txt_mtime_ns == cal_mtime
+            and getattr(cached, "ckpt_dir_mtime_ns", 0) == ckpt_mtime
+        ):
+            return cached
+
+        with b_lock:
+            cal_mtime = cal_file.stat().st_mtime_ns
+            ckpt_mtime = ckpt_dir.stat().st_mtime_ns if ckpt_dir.is_dir() else 0
+            cached = getattr(self, "_disk_baseline_cache", None)
+            if (
+                cached is not None
+                and cached.day_txt_mtime_ns == cal_mtime
+                and getattr(cached, "ckpt_dir_mtime_ns", 0) == ckpt_mtime
+            ):
+                return cached
+            all_syms, index_syms, configured_exprs = self._realtime_universe_and_exprs()
+            baseline = load_disk_baseline_snapshot(
+                provider_uri=self.provider_uri,
+                symbols_path=self.symbols_path,
+                region=self.region,
+                all_symbols=all_syms,
+                index_symbols=index_syms,
+                configured_expressions=configured_exprs,
+                read_pool_constituents_fn=self._read_instruments,
+            )
+            self._disk_baseline_cache = baseline
+            return baseline
+
+    def _start_realtime_prewarm(self) -> None:
+        """Warm read-only CYQ disk baseline in background without touching Qlib or network."""
+        def _bg() -> None:
+            try:
+                self._ensure_disk_baseline()
+            except (OSError, ValueError) as exc:
+                app.logger.warning(f"Realtime baseline prewarm failed: {exc}")
+
+        threading.Thread(target=_bg, name="cn-realtime-prewarm", daemon=True).start()
+
+    def refresh_realtime(self) -> dict:
+        """Fetch live TDX quotes + unified CYQ into memory and publish overlay/anchors/cache atomically."""
+        from rdagent.log.server.realtime import build_cn_realtime_overlay
+
+        lock = getattr(self, "_realtime_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._realtime_lock = lock
+
+        with lock:
+            baseline = self._ensure_disk_baseline()
+            all_syms, index_syms, configured_exprs = self._realtime_universe_and_exprs()
+            prev_view = self.current_view()
+            prev_ov = prev_view.overlay
+            prev_rev = prev_ov.revision if prev_ov is not None else 0
+
+            overlay, baseline, summary = build_cn_realtime_overlay(
+                provider_uri=self.provider_uri,
+                symbols_path=self.symbols_path,
+                region=self.region,
+                all_symbols=all_syms,
+                index_symbols=index_syms,
+                configured_expressions=configured_exprs,
+                read_pool_constituents_fn=self._read_instruments,
+                cached_baseline=baseline,
+                previous_revision=prev_rev,
+            )
+            self._disk_baseline_cache = baseline
+            new_view = self.publish_realtime_overlay(overlay)
+            start, end = new_view.data_range
+            summary["data_range"] = {"start": start, "end": end}
+            summary["realtime"] = new_view.status_dict
+            return summary
 
     def _init_qlib(self) -> None:
+        global _qlib_active_state
         import qlib
         from qlib.data import D
 
-        # Use a STRING provider_uri (not a dict) so qlib sets __DEFAULT_FREQ,
-        # which LocalPITProvider relies on to resolve the `financial/` subdir
-        # for point-in-time queries. expression_cache=None keeps behavior
-        # consistent with the previous init.
-        qlib.init(
-            provider_uri=self.provider_uri,
-            expression_cache=None,
-        )
-        self.D = D
+        _, _, cal_mtime = self._read_disk_calendar_state()
+        resolved_uri = str(Path(self.provider_uri).resolve())
+        with _qlib_runtime_lock:
+            # Use a STRING provider_uri (not a dict) so qlib sets __DEFAULT_FREQ,
+            # which LocalPITProvider relies on to resolve the `financial/` subdir
+            # for point-in-time queries. expression_cache=None keeps behavior
+            # consistent with the previous init.
+            qlib.init(
+                provider_uri=self.provider_uri,
+                expression_cache=None,
+            )
+            self.D = D
+            self._qlib_initialized = True
+            self._qlib_loaded_cal_mtime_ns = cal_mtime
+            _qlib_active_state = (resolved_uri, cal_mtime)
+
+    def _ensure_qlib_runtime_synced_locked(self, cal_mtime_ns: int) -> None:
+        """Ensure Qlib's process-global ``provider_uri`` & in-memory ``Cal`` match this region and latest disk ``day.txt``."""
+        global _qlib_active_state
+        if not getattr(self, "_qlib_initialized", False):
+            return
+        if getattr(self, "_qlib_loaded_cal_mtime_ns", 0) != cal_mtime_ns:
+            batch_cache = getattr(self, "_disk_batch_cache", None)
+            batch_lock = getattr(self, "_disk_batch_lock", None)
+            if batch_cache is not None and batch_lock is not None:
+                with batch_lock:
+                    batch_cache.clear()
+        resolved_uri = str(Path(self.provider_uri).resolve())
+        target_state = (resolved_uri, cal_mtime_ns)
+        if _qlib_active_state != target_state:
+            import qlib
+            from qlib.data import D
+
+            qlib.init(
+                provider_uri=self.provider_uri,
+                expression_cache=None,
+            )
+            self.D = D
+            self._qlib_loaded_cal_mtime_ns = cal_mtime_ns
+            _qlib_active_state = target_state
 
     def _load_symbols(self) -> None:
         p = Path(self.symbols_path)
@@ -1308,7 +1618,8 @@ class QlibDataProvider:
         # Map each expression to its aliases, including aliases sharing a field.
         meta_by_sym = {r["symbol"]: r for r in inst}
         out: list[dict] = []
-        for _, r in df.iterrows():
+        records = df.to_dict(orient="records")
+        for r in records:
             sym = r.get("instrument")
             if not sym:
                 continue
@@ -1345,6 +1656,37 @@ class QlibDataProvider:
                 return None
 
         root = Path(self.provider_uri)
+        is_real_provider = isinstance(self, QlibDataProvider)
+        if is_real_provider:
+            with self.pin_current_view() as view:
+                inst_path = self._instrument_path(market, pred_date=pred_date) if pred_date else self._instrument_path(market)
+                ov = view.active_overlay
+                key = (
+                    market,
+                    pred_date or "",
+                    date,
+                    adjustment,
+                    revision(root / "calendars/day.txt"),
+                    str(inst_path),
+                    revision(inst_path),
+                    (ov.trade_date, ov.revision, view.generation) if ov is not None else ("disk", view.generation),
+                )
+
+                def compute():
+                    rows = (
+                        self.market_snapshot(market, date, screening=True, pred_date=pred_date)
+                        if pred_date
+                        else self.market_snapshot(market, date, screening=True)
+                    )
+                    metrics = self.screening_metrics([row["symbol"] for row in rows], date, adjustment)
+                    chip_metrics = self.chip_snapshot_metrics([row["symbol"] for row in rows], date, adjustment)
+                    for row in rows:
+                        row.update(metrics.get(row["symbol"], {}))
+                        row.update(chip_metrics.get(row["symbol"], {}))
+                    return rows
+
+                return view.screening_cache.get(key, compute, refresh=refresh)
+
         inst_path = self._instrument_path(market, pred_date=pred_date) if pred_date else self._instrument_path(market)
         key = (
             market,
@@ -1354,9 +1696,10 @@ class QlibDataProvider:
             revision(root / "calendars/day.txt"),
             str(inst_path),
             revision(inst_path),
+            None,
         )
 
-        def compute():
+        def compute_mock():
             rows = (
                 self.market_snapshot(market, date, screening=True, pred_date=pred_date)
                 if pred_date
@@ -1369,7 +1712,7 @@ class QlibDataProvider:
                 row.update(chip_metrics.get(row["symbol"], {}))
             return rows
 
-        return self._screening_cache.get(key, compute, refresh=refresh)
+        return self._screening_cache.get(key, compute_mock, refresh=refresh)
 
     def chip_snapshot_metrics(self, symbols: list[str], date: str, adjustment: str) -> dict[str, dict]:
         from rdagent.log.server.screening import CHIP_COST_FIELDS, chip_cost_metrics
@@ -1387,8 +1730,16 @@ class QlibDataProvider:
             return {}
         frame, _ = self.adjust_prices(frame, adjustment, [close])
         frame, _ = self.adjust_chip_prices(frame, adjustment, prices)
-        return {symbol: chip_cost_metrics(row[close], {key: row[expr] for key, expr in prices.items()})
-                for (_, symbol), row in frame.iterrows()}
+        inst_vals = frame.index.get_level_values("instrument")
+        close_vals = frame[close].tolist()
+        price_lists = {key: frame[expr].tolist() for key, expr in prices.items()}
+        out_chip: dict[str, dict] = {}
+        for i, symbol in enumerate(inst_vals):
+            out_chip[symbol] = chip_cost_metrics(
+                close_vals[i],
+                {key: vals[i] for key, vals in price_lists.items()},
+            )
+        return out_chip
 
     def screening_metrics(self, symbols: list[str], date: str, adjustment: str) -> dict[str, dict]:
         from rdagent.log.server.screening import SCREENING_HISTORY_DAYS, historical_screening_metrics
@@ -1412,7 +1763,12 @@ class QlibDataProvider:
         if "close" in fields and helper and helper not in expressions:
             expressions.append(helper)
         calendar_path = Path(self.provider_uri) / "calendars" / "day.txt"
-        trading_dates = sorted(day.strip() for day in calendar_path.read_text().splitlines() if day.strip() and day.strip() <= date)
+        disk_dates = [day.strip() for day in calendar_path.read_text().splitlines() if day.strip()]
+        disk_end = disk_dates[-1] if disk_dates else ""
+        ov = self._active_realtime_overlay(disk_end=disk_end)
+        if ov is not None and ov.trade_date not in disk_dates:
+            disk_dates.append(ov.trade_date)
+        trading_dates = sorted(day for day in disk_dates if day <= date)
         if not trading_dates:
             return {}
         start = trading_dates[-SCREENING_HISTORY_DAYS:][0]
@@ -1427,41 +1783,88 @@ class QlibDataProvider:
     def _parse_date(self, s: str) -> str:
         return pd.Timestamp(s).strftime("%Y-%m-%d")
 
+    def _extract_latest_anchors_from_df(
+        self, df: pd.DataFrame, targets: list[str], last: str, anchor_store
+    ) -> list[str]:
+        """Populate ``anchor_store`` from a ``$factor`` DataFrame; return unresolved symbols."""
+        if df.empty or "$factor" not in df.columns:
+            return targets
+        s = df["$factor"]
+        valid = s[s.notna() & (s > 0) & (s < float("inf"))]
+        if valid.empty:
+            return targets
+        tail_s = valid.sort_index(level="date").groupby(level="instrument").tail(1)
+        entries: dict[tuple[str, str], dict] = {}
+        found: set[str] = set()
+        for (dt_val, sym), fac_val in tail_s.items():
+            entries[(sym, last)] = {
+                "date": pd.Timestamp(dt_val).strftime("%Y-%m-%d"),
+                "factor": float(fac_val),
+            }
+            found.add(sym)
+        anchor_store.put_many(entries)
+        return [sym for sym in targets if sym not in found]
+
     def latest_price_anchors(self, instruments: list[str]) -> dict[str, dict]:
-        """Latest valid factor per symbol, independent of the requested window."""
-        first, last = self.data_range
-        missing = [symbol for symbol in instruments if (symbol, last) not in self._price_anchor_cache]
-        if missing:
-            history = self.query(missing, ["$factor"], first, last)
-            if history.empty:
-                raise ValueError(f"No adjustment factor available for {', '.join(missing)}")
-            for symbol in missing:
-                try:
-                    factors = history.xs(symbol, level="instrument")["$factor"].sort_index()
-                except KeyError as error:
-                    raise ValueError(f"No adjustment factor available for {symbol}") from error
-                factors = factors[factors.notna() & (factors > 0) & (factors < float("inf"))]
-                if factors.empty:
-                    raise ValueError(f"No valid adjustment factor available for {symbol}")
-                self._price_anchor_cache[(symbol, last)] = {
-                    "date": pd.Timestamp(factors.index[-1]).strftime("%Y-%m-%d"),
-                    "factor": float(factors.iloc[-1]),
-                }
-        return {symbol: self._price_anchor_cache[(symbol, last)] for symbol in instruments}
+        """Latest valid factor per symbol from the current atomically published view."""
+        with self.pin_current_view() as view:
+            first, last = view.data_range
+            store = view.anchor_store
+            found, missing = store.get_many(instruments, last)
+            if missing:
+                if len(missing) >= 50:
+                    cal_path = Path(self.provider_uri) / "calendars" / "day.txt"
+                    if cal_path.is_file():
+                        cal_days = [
+                            ln.strip()
+                            for ln in cal_path.read_text(encoding="utf-8").splitlines()
+                            if ln.strip() and ln.strip() <= last
+                        ]
+                        if len(cal_days) > 120:
+                            recent_df = self.query(missing, ["$factor"], cal_days[-60], last)
+                            missing = self._extract_latest_anchors_from_df(recent_df, missing, last, store)
+
+                if missing:
+                    history = self.query(missing, ["$factor"], first, last)
+                    if history.empty:
+                        raise ValueError(f"No adjustment factor available for {', '.join(missing)}")
+                    still_missing = self._extract_latest_anchors_from_df(history, missing, last, store)
+                    if still_missing:
+                        raise ValueError(f"No valid adjustment factor available for {still_missing[0]}")
+                found, still_unresolved = store.get_many(instruments, last)
+                if still_unresolved:
+                    raise ValueError(f"No valid adjustment factor available for {still_unresolved[0]}")
+            return found
 
     def adjust_prices(self, df: pd.DataFrame, mode: str, price_expressions: list[str]) -> tuple[pd.DataFrame, dict]:
-        """Convert configured nominal OHLC exactly once; other fields stay intact."""
-        if mode == "none":
+        """Convert configured nominal OHLC exactly once for equities; benchmark indices have no XD/XR adjustment."""
+        if mode == "none" or df.empty:
             return df, {}
+        index_syms = self._benchmark_index_symbols()
+        instruments = df.index.get_level_values("instrument")
+        if index_syms:
+            is_idx = pd.Series([str(s).upper() in index_syms for s in instruments], index=df.index, dtype=bool)
+            if bool(is_idx.all()):
+                return df, {}
+        else:
+            is_idx = None
+
         anchors = {}
         if mode == "qfq":
-            instruments = df.index.get_level_values("instrument")
-            anchors = self.latest_price_anchors(list(instruments.unique()))
-            latest = pd.Series([anchors[symbol]["factor"] for symbol in instruments], index=df.index)
+            equity_unique = [s for s in instruments.unique() if not index_syms or str(s).upper() not in index_syms]
+            anchors = self.latest_price_anchors(equity_unique) if equity_unique else {}
+            latest = pd.Series(
+                [anchors[symbol]["factor"] if symbol in anchors else 1.0 for symbol in instruments],
+                index=df.index,
+            )
             multiplier = df["$factor"] / latest
         else:
             # Stored close = nominal * factor; adjclose is unnormalized hfq.
             multiplier = df["$factor*$adjclose/$close"]
+
+        if is_idx is not None and bool(is_idx.any()):
+            multiplier = multiplier.where(~is_idx, 1.0)
+
         valid_price = df[price_expressions].notna().any(axis=1)
         valid_factor = multiplier.notna() & (multiplier > 0) & (multiplier < float("inf"))
         if (valid_price & ~valid_factor).any():
@@ -1472,21 +1875,34 @@ class QlibDataProvider:
         return df, anchors
 
     def adjust_chip_prices(self, df: pd.DataFrame, mode: str, fields: dict) -> tuple[pd.DataFrame, dict]:
-        """Convert chip cost prices to ``mode`` (``qfq`` / ``hfq`` / ``none``), never rates."""
+        """Convert chip cost prices to ``mode`` (``qfq`` / ``hfq`` / ``none``) for equities; indices stay raw points."""
         expressions = list(set(fields.values()))
-        if not expressions or not df[expressions].notna().any().any():
+        if not expressions or df.empty or not df[expressions].notna().any().any():
             return df, {}
         stored_mode = getattr(self, "chips", {}).get("price_adjustment", "qfq")
         if stored_mode == "none":
             return self.adjust_prices(df, mode, expressions)
+        index_syms = self._benchmark_index_symbols()
         instruments = df.index.get_level_values("instrument")
-        anchors = self.latest_price_anchors(list(instruments.unique()))
+        if index_syms:
+            is_idx = pd.Series([str(s).upper() in index_syms for s in instruments], index=df.index, dtype=bool)
+            if bool(is_idx.all()):
+                return df, {}
+        else:
+            is_idx = None
+        equity_unique = [s for s in instruments.unique() if not index_syms or str(s).upper() not in index_syms]
+        anchors = self.latest_price_anchors(equity_unique) if equity_unique else {}
         if mode == "qfq":
             return df, anchors
-        latest = pd.Series([anchors[symbol]["factor"] for symbol in instruments], index=df.index)
+        latest = pd.Series(
+            [anchors[symbol]["factor"] if symbol in anchors else 1.0 for symbol in instruments],
+            index=df.index,
+        )
         multiplier = latest / df["$factor"]
         if mode == "hfq":
             multiplier = multiplier * df["$factor*$adjclose/$close"]
+        if is_idx is not None and bool(is_idx.any()):
+            multiplier = multiplier.where(~is_idx, 1.0)
         valid_price = df[expressions].notna().any(axis=1)
         valid_factor = multiplier.notna() & (multiplier > 0) & (multiplier < float("inf"))
         if (valid_price & ~valid_factor).any():
@@ -1496,6 +1912,69 @@ class QlibDataProvider:
             df[expression] = df[expression] * multiplier
         return df, anchors
 
+    def _query_disk(
+        self,
+        instruments: list[str],
+        fields: list[str],
+        start: str,
+        end: str,
+        freq: str = "day",
+    ) -> pd.DataFrame:
+        _, _, cal_mtime = self._read_disk_calendar_state()
+        use_batch_cache = freq == "day" and len(instruments) >= 50 and getattr(self, "_disk_batch_cache", None) is not None
+        s_str = ""
+        e_str = ""
+        inst_tuple: tuple[str, ...] = ()
+        if use_batch_cache:
+            try:
+                s_str = self._parse_date(start)
+                e_str = self._parse_date(end)
+                inst_tuple = tuple(instruments)
+                with self._disk_batch_lock:
+                    for (c_mt, c_inst, c_fields, c_start, c_end), c_df in list(self._disk_batch_cache.items()):
+                        if c_mt == cal_mtime and c_inst == inst_tuple and c_start <= s_str and c_end >= e_str:
+                            if set(fields).issubset(c_fields):
+                                self._disk_batch_cache.move_to_end((c_mt, c_inst, c_fields, c_start, c_end))
+                                d_lvl = c_df.index.get_level_values("date")
+                                mask = (d_lvl >= pd.Timestamp(s_str)) & (d_lvl <= pd.Timestamp(e_str))
+                                return c_df.loc[mask, list(fields)].copy()
+            except (OSError, ValueError):
+                use_batch_cache = False
+
+        if getattr(self, "_qlib_initialized", False):
+            with _qlib_runtime_lock:
+                self._ensure_qlib_runtime_synced_locked(cal_mtime)
+                df: pd.DataFrame = self.D.features(
+                    instruments,
+                    fields,
+                    start_time=start,
+                    end_time=end,
+                    freq=freq,
+                )
+        else:
+            df = self.D.features(
+                instruments,
+                fields,
+                start_time=start,
+                end_time=end,
+                freq=freq,
+            )
+        if df.empty:
+            return df
+        df = df.swaplevel().sort_index()
+        df.index.names = ["date", "instrument"]
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.map("_".join)
+
+        if use_batch_cache:
+            cache_key = (cal_mtime, inst_tuple, tuple(df.columns), s_str, e_str)
+            with self._disk_batch_lock:
+                self._disk_batch_cache[cache_key] = df
+                self._disk_batch_cache.move_to_end(cache_key)
+                while len(self._disk_batch_cache) > 4:
+                    self._disk_batch_cache.popitem(last=False)
+        return df
+
     def query(
         self,
         instruments: list[str],
@@ -1504,20 +1983,37 @@ class QlibDataProvider:
         end: str,
         freq: str = "day",
     ) -> pd.DataFrame:
-        df: pd.DataFrame = self.D.features(
-            instruments,
-            fields,
-            start_time=start,
-            end_time=end,
-            freq=freq,
-        )
-        if df.empty:
-            return df
-        df = df.swaplevel().sort_index()
-        df.index.names = ["date", "instrument"]
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.map("_".join)
-        return df
+        if freq == "day":
+            view = self.current_view()
+            disk_end = view.disk_end
+            ov = view.active_overlay
+            if ov is not None:
+                s_str = self._parse_date(start)
+                e_str = self._parse_date(end)
+                if e_str < ov.trade_date:
+                    return self._query_disk(instruments, fields, start, end, freq=freq)
+                if disk_end and s_str > disk_end:
+                    if s_str <= ov.trade_date <= e_str:
+                        return ov.select(instruments, list(fields))
+                    return pd.DataFrame()
+                hist_end = disk_end if disk_end else end
+                hist_df = (
+                    self._query_disk(instruments, fields, start, hist_end, freq=freq)
+                    if (not disk_end or s_str <= disk_end)
+                    else pd.DataFrame()
+                )
+                rt_df = ov.select(instruments, list(fields)) if ov.trade_date <= e_str else pd.DataFrame()
+                if hist_df.empty:
+                    return rt_df
+                if rt_df.empty:
+                    return hist_df
+                rt_df = rt_df.reindex(columns=hist_df.columns)
+                merged = pd.concat([hist_df, rt_df])
+                if merged.index.has_duplicates:
+                    merged = merged[~merged.index.duplicated(keep="last")]
+                return merged.sort_index()
+
+        return self._query_disk(instruments, fields, start, end, freq=freq)
 
 
 def _get_provider(region: str) -> QlibDataProvider | None:
@@ -1563,7 +2059,45 @@ def reload_qlib_region(region: str):
         "region": region,
         "data_range": {"start": start, "end": end},
         "symbols_count": len(provider._symbols),
+        "realtime": provider.realtime_status,
     }), 200
+
+
+@app.route("/api/qlib/realtime/<region>", methods=["POST"])
+def refresh_qlib_realtime(region: str):
+    """Fetch live intraday quotes & CYQ from Tongdaxin into memory without writing to disk."""
+    from rdagent.log.server.realtime import RealtimeDataError
+
+    try:
+        provider = _get_provider(region)
+        if provider is None:
+            err = _qlib_failed_regions.get(region, "unknown error")
+            return jsonify({
+                "status": "error",
+                "region": region,
+                "error": f"Region '{region}' failed to load: {err}",
+            }), 503
+        summary = provider.refresh_realtime()
+        app.logger.info(
+            f"Region {region} realtime refreshed: status={summary.get('status')} "
+            f"trade_date={summary.get('trade_date') or summary.get('tdx_trade_date')} "
+            f"stocks={summary.get('stocks_count', 0)} indices={summary.get('indices_count', 0)}"
+        )
+        return jsonify(summary), 200
+    except ValueError as e:
+        return jsonify({"status": "error", "region": region, "error": str(e)}), 400
+    except RealtimeDataError as e:
+        app.logger.warning(f"Region {region} realtime blocked by data continuity/integrity check: {e}")
+        return jsonify({"status": "error", "region": region, "error": str(e)}), 409
+    except Exception as e:
+        import traceback as tb
+
+        return jsonify({
+            "status": "error",
+            "region": region,
+            "error": str(e),
+            "trace": tb.format_exc(),
+        }), 500
 
 
 @app.route("/api/symbols/<region>", methods=["GET"])
@@ -1653,15 +2187,16 @@ def get_ohlcv(region: str):
         added_helpers = [field for field in dict.fromkeys(helper_fields) if field not in all_fields]
         all_fields.extend(added_helpers)
 
-        df = provider.query(instruments, all_fields, start, end)
-        if df.empty:
-            return jsonify({"data": [], "adjustment": applied_adjustment, "adjustment_anchors": {}})
-        anchors = {}
-        if price_expressions:
-            df, anchors = provider.adjust_prices(df, adjustment, price_expressions)
-        chip_anchors = {}
-        if chip_prices:
-            df, chip_anchors = provider.adjust_chip_prices(df, adjustment, chip_prices)
+        with _pin_provider_view(provider):
+            df = provider.query(instruments, all_fields, start, end)
+            if df.empty:
+                return jsonify({"data": [], "adjustment": applied_adjustment, "adjustment_anchors": {}})
+            anchors = {}
+            if price_expressions:
+                df, anchors = provider.adjust_prices(df, adjustment, price_expressions)
+            chip_anchors = {}
+            if chip_prices:
+                df, chip_anchors = provider.adjust_chip_prices(df, adjustment, chip_prices)
         if added_helpers:
             df = df.drop(columns=added_helpers)
         df = df.reset_index()
@@ -1672,11 +2207,17 @@ def get_ohlcv(region: str):
                 rename_map[expr] = key
         if rename_map:
             df = df.rename(columns=rename_map)
-        # Drop suspended days: close NaN or volume == 0 (use display keys).
+        # Drop suspended days for equities (close NaN or volume == 0); exempt benchmark indices
+        # so index K-lines & chips never vanish when an index has no reported volume.
         if "close" in df.columns:
             df = df[df["close"].notna()]
         if "volume" in df.columns:
-            df = df[df["volume"].fillna(0) > 0]
+            bench_idx_syms = provider._benchmark_index_symbols()
+            if bench_idx_syms and "instrument" in df.columns:
+                is_bench_idx = df["instrument"].astype(str).str.upper().isin(bench_idx_syms)
+                df = df[is_bench_idx | (df["volume"].fillna(0) > 0)]
+            else:
+                df = df[df["volume"].fillna(0) > 0]
         if df.empty:
             return jsonify({"data": [], "adjustment": applied_adjustment, "adjustment_anchors": anchors})
         # Loss-making stocks: tushare returns NaN for PE/PE_TTM (earnings ≤ 0).
@@ -1810,30 +2351,31 @@ def get_market_snapshot(region: str):
     provider = _get_provider(region)
     if provider is None:
         return jsonify({"error": f"Region '{region}' not loaded"}), 503
-    date = request.args.get("date")
-    if not date:
-        _, date = provider.data_range
-    screening = request.args.get("screening") == "1"
-    adjustment = request.args.get("adjustment") or provider.price_adjustment
-    if screening and adjustment not in ("none", "qfq", "hfq"):
-        return jsonify({"error": "adjustment must be none, qfq or hfq"}), 400
-    try:
-        date = provider._parse_date(date)
-        if screening:
-            if pred_date:
-                rows = provider.screened_snapshot(
-                    market, date, adjustment, refresh=request.args.get("refresh") == "1", pred_date=pred_date
-                )
+    with _pin_provider_view(provider):
+        date = request.args.get("date")
+        if not date:
+            _, date = provider.data_range
+        screening = request.args.get("screening") == "1"
+        adjustment = request.args.get("adjustment") or provider.price_adjustment
+        if screening and adjustment not in ("none", "qfq", "hfq"):
+            return jsonify({"error": "adjustment must be none, qfq or hfq"}), 400
+        try:
+            date = provider._parse_date(date)
+            if screening:
+                if pred_date:
+                    rows = provider.screened_snapshot(
+                        market, date, adjustment, refresh=request.args.get("refresh") == "1", pred_date=pred_date
+                    )
+                else:
+                    rows = provider.screened_snapshot(market, date, adjustment, refresh=request.args.get("refresh") == "1")
             else:
-                rows = provider.screened_snapshot(market, date, adjustment, refresh=request.args.get("refresh") == "1")
-        else:
-            if pred_date:
-                rows = provider.market_snapshot(market, date, pred_date=pred_date)
-            else:
-                rows = provider.market_snapshot(market, date)
-    except Exception as e:
-        import traceback as tb
-        return jsonify({"error": str(e), "trace": tb.format_exc()}), 500
+                if pred_date:
+                    rows = provider.market_snapshot(market, date, pred_date=pred_date)
+                else:
+                    rows = provider.market_snapshot(market, date)
+        except Exception as e:
+            import traceback as tb
+            return jsonify({"error": str(e), "trace": tb.format_exc()}), 500
     # Join prediction scores. Prediction pools (`pred:<name>`) carry their own
     # CSV metadata; regular markets use region config `predictions` mapping with
     # fallback to <PREDICTION_ROOT>/<market>_valueback.
@@ -1945,8 +2487,147 @@ def get_data_range():
             out[region] = {"start": "", "end": "", "error": _qlib_failed_regions.get(region, "unknown")}
         else:
             start, end = provider.data_range
-            out[region] = {"start": start, "end": end, "price_adjustment": provider.price_adjustment}
+            out[region] = {
+                "start": start,
+                "end": end,
+                "price_adjustment": provider.price_adjustment,
+                "realtime": provider.realtime_status,
+            }
     return jsonify({"regions": out}), 200
+
+
+def _redact_sensitive_config(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(sec in kl for sec in ("token", "secret", "password", "api_key", "apikey")) and isinstance(v, str) and v:
+                out[k] = v[:4] + "****" + v[-2:] if len(v) > 8 else "****"
+            else:
+                out[k] = _redact_sensitive_config(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_sensitive_config(x) for x in obj]
+    return obj
+
+
+@app.route("/api/settings", methods=["GET"])
+def get_system_settings():
+    """Return RD-Agent runtime configuration, region summaries, scenario splits, and TDX server pool status."""
+    import json as _json
+    from dataclasses import asdict
+    from rdagent.core.region_config import (
+        DEFAULT_CONFIG_PATH,
+        get_available_regions,
+        get_cached_benchmarks,
+        get_cached_markets,
+        get_default_region,
+        get_region_config,
+    )
+    from rdagent.log.server.realtime import GLOBAL_TDX_ROTATOR
+
+    raw_cfg = {}
+    if DEFAULT_CONFIG_PATH.is_file():
+        try:
+            raw_cfg = _redact_sensitive_config(_json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")))
+        except Exception as exc:
+            raw_cfg = {"_parse_error": str(exc)}
+
+    regions_detail = {}
+    for reg in get_available_regions():
+        try:
+            ri_dict = _redact_sensitive_config(asdict(get_region_config(reg)))
+        except Exception as exc:
+            ri_dict = {"error": str(exc)}
+        prov = _get_provider(reg)
+        if prov is not None:
+            d_start, d_end = prov.disk_data_range
+            eff_start, eff_end = prov.data_range
+            regions_detail[reg] = {
+                "loaded": True,
+                "config": ri_dict,
+                "disk_data_range": {"start": d_start, "end": d_end},
+                "data_range": {"start": eff_start, "end": eff_end},
+                "realtime": prov.realtime_status,
+                "symbols_count": len(prov._symbols),
+                "markets": get_cached_markets(reg),
+                "benchmarks": get_cached_benchmarks(reg),
+            }
+        else:
+            regions_detail[reg] = {
+                "loaded": False,
+                "error": _qlib_failed_regions.get(reg, "not loaded"),
+                "config": ri_dict,
+            }
+
+    scenarios = {}
+    try:
+        from rdagent.app.qlib_rd_loop.conf import (  # type: ignore
+            FACTOR_PROP_SETTING,
+            MODEL_PROP_SETTING,
+            QUANT_PROP_SETTING,
+        )
+
+        def _split(s):
+            return {
+                "train_start": s.train_start,
+                "train_end": s.train_end,
+                "valid_start": s.valid_start,
+                "valid_end": s.valid_end,
+                "test_start": s.test_start,
+                "test_end": s.test_end,
+            }
+
+        scenarios = {
+            "factor": _split(FACTOR_PROP_SETTING),
+            "model": _split(MODEL_PROP_SETTING),
+            "quant": _split(QUANT_PROP_SETTING),
+        }
+    except Exception:
+        scenarios = {}
+
+    return jsonify({
+        "config_path": str(DEFAULT_CONFIG_PATH),
+        "config_exists": DEFAULT_CONFIG_PATH.is_file(),
+        "default_region": get_default_region(),
+        "available_regions": get_available_regions(),
+        "raw_config": raw_cfg,
+        "regions": regions_detail,
+        "scenarios": scenarios,
+        "ui_setting": {
+            "port": app.config.get("UI_SERVER_PORT", 19899),
+            "log_trace_path": str(log_folder_path),
+            "static_path": str(app.static_folder),
+            "prediction_root": str(PREDICTION_ROOT),
+        },
+        "tdx": GLOBAL_TDX_ROTATOR.get_status(),
+    }), 200
+
+
+@app.route("/api/settings/tdx", methods=["GET"])
+def get_tdx_settings():
+    """Return persisted/current Tongdaxin domestic 7709 server pool status without network probing."""
+    from rdagent.log.server.realtime import GLOBAL_TDX_ROTATOR
+
+    return jsonify(GLOBAL_TDX_ROTATOR.get_status()), 200
+
+
+@app.route("/api/settings/tdx/probe", methods=["POST"])
+def probe_tdx_settings():
+    """Manually probe all candidate domestic Tongdaxin 7709 servers and persist healthy nodes."""
+    from rdagent.log.server.realtime import GLOBAL_TDX_ROTATOR
+
+    try:
+        result = GLOBAL_TDX_ROTATOR.probe_all_servers()
+        return jsonify({"status": "success", **result}), 200
+    except Exception as exc:
+        import traceback as tb
+
+        return jsonify({
+            "status": "error",
+            "error": str(exc),
+            "trace": tb.format_exc(),
+        }), 500
 
 
 @app.route("/", methods=["GET"])

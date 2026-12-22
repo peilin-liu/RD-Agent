@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 const source = readFileSync(new URL('../src/utils/api.js', import.meta.url), 'utf8')
   .replace("import request from './request';", 'const request = (...args) => globalThis.snapshotRequest(...args);');
-const { getInstruments, getMarketSnapshot } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const { getInstruments, getMarketSnapshot, fetchRealtimeQlib, getSystemSettings, probeTdxServers } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 
 test('duplicate and refresh requests share the pending computation, then permit a fresh request', async () => {
   const calls = []; let resolve;
@@ -46,4 +46,26 @@ test('prediction pool requests forward pred_date and keep distinct pred_date sna
   assert.equal(calls.length, 3);
   assert.match(calls[1].url, /pred_date=2026-12-11/);
   assert.match(calls[2].url, /pred_date=2026-12-10/);
+});
+
+test('fetchRealtimeQlib posts to region realtime endpoint', async () => {
+  const calls = [];
+  globalThis.snapshotRequest = config => { calls.push(config); return Promise.resolve({ status: 'success' }); };
+  const res = await fetchRealtimeQlib('cn');
+  assert.equal(res.status, 'success');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'post');
+  assert.match(calls[0].url, /api\/qlib\/realtime\/cn$/);
+});
+
+test('settings and TDX manual probe endpoints match expected paths and methods', async () => {
+  const calls = [];
+  globalThis.snapshotRequest = config => { calls.push(config); return Promise.resolve({ status: 'success' }); };
+  await getSystemSettings();
+  await probeTdxServers();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].method, 'get');
+  assert.match(calls[0].url, /api\/settings$/);
+  assert.equal(calls[1].method, 'post');
+  assert.match(calls[1].url, /api\/settings\/tdx\/probe$/);
 });

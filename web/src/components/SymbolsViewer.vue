@@ -130,7 +130,7 @@
             <p class="stock-meta">
               {{ selectedInfo?.industry_name || '日 K 线' }}
               <span v-if="selectedPredictionSummary"> · {{ selectedPredictionSummary }}</span>
-              <span v-if="latestTradingDate"> · 数据截至 {{ latestTradingDate }}</span>
+              <span v-if="latestTradingDate"> · 数据截至 {{ latestTradingDate }}<template v-if="realtimeStatus?.active && endDate === latestTradingDate">（实时 {{ realtimeStatus.quote_time || "" }}）</template></span>
               <span> · {{ adjustmentLabel }}<template v-if="adjustment === 'qfq' && adjustmentAnchorDate">（基准 {{ adjustmentAnchorDate }}）</template></span>
             </p>
           </div>
@@ -236,13 +236,13 @@ import { getSymbols, getOHLCV, getDataRange, getMarkets, getInstruments, getMark
 import { isPredictionMarket, marketLabel, marketSelectOptions } from "@/utils/marketLabels";
 import { snapshotSortFields, snapshotNumber, formatSnapshotNumber } from "@/utils/marketSnapshot";
 import { resolveChipLayers, chipNumber } from "@/utils/chips";
-import type { PriceAdjustment } from "@/utils/api";
+import type { PriceAdjustment, RealtimeStatusMeta } from "@/utils/api";
 import * as echarts from "echarts";
 import MarketSnapshot from "./MarketSnapshot.vue";
 import StockScreener from "./StockScreener.vue";
 import { emptyScreen, chipFieldsFor, indicatorFieldsFor, maScreenPeriods, matchesScreen, screenCount, screeningRuleLabel } from "@/utils/stockScreener";
 
-const props = defineProps<{ region: string }>();
+const props = defineProps<{ region: string; realtimeTick?: number }>();
 
 // View mode: 'single' (K-line) or 'market' (snapshot table). Lives in the URL
 // query (?view=market|single) so a refresh keeps the view and the URL is
@@ -258,6 +258,7 @@ const viewMode = ref<"single" | "market">(
 const marketSnapRef = ref<any>(null);
 // Latest trading day, passed to MarketSnapshot so it defaults the date picker.
 const latestTradingDate = ref<string>("");
+const realtimeStatus = ref<RealtimeStatusMeta | null>(null);
 function switchToMarket() {
   chartRequest++;
   dataLoading.value = false;
@@ -615,14 +616,39 @@ async function loadLatestDate() {
   try {
     const res: any = await getDataRange();
     const region = res?.regions?.[props.region] || res?.[props.region];
-    const useDataEnd = !endDate.value || endDate.value === latestTradingDate.value;
+    const prevLatest = latestTradingDate.value;
+    const useDataEnd = !endDate.value || endDate.value === prevLatest || (prevLatest && endDate.value < (region?.end || ""));
     latestTradingDate.value = region?.end || res?.end || "";
-    if (useDataEnd) endDate.value = latestTradingDate.value || null;
+    realtimeStatus.value = region?.realtime || null;
+    if (useDataEnd && (!endDate.value || endDate.value === prevLatest)) {
+      endDate.value = latestTradingDate.value || null;
+    }
     if (!adjustmentChosen && isAdjustment(region?.price_adjustment)) {
       adjustment.value = region.price_adjustment;
     }
   } catch (e) { /* non-fatal */ }
 }
+
+watch(() => props.realtimeTick, async (tick) => {
+  if (!tick) return;
+  const prevEnd = endDate.value;
+  await loadLatestDate();
+  if (viewMode.value === "market") {
+    marketSnapRef.value?.syncLatestAndFetch?.(latestTradingDate.value);
+    return;
+  }
+  if (selectedSymbol.value) {
+    fetchData();
+  }
+  // If screeningDate already changed via endDate update, its watcher triggered loadMetrics;
+  // otherwise (repeated intraday refresh on the same trading date), force a fresh snapshot fetch.
+  if (endDate.value === prevEnd) {
+    metricsRequest++;
+    metricsLoading.value = false;
+    resetMetrics();
+    loadMetrics(constituentsRequest, true);
+  }
+});
 let chartResizeObserver: ResizeObserver | undefined;
 watch(chartDom, (element, previous) => {
   previous?.removeEventListener("wheel", onChartWheel);

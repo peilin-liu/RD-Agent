@@ -241,3 +241,37 @@ export function reloadQlib(region) {
         },
     })
 }
+
+export function fetchRealtimeQlib(region) {
+    return request({
+        url: url + `api/qlib/realtime/${region}`,
+        method: 'post',
+        headers: {
+            'Content-Type': 'application/json'
+        },
+    })
+}
+
+export function getSystemSettings() {
+    return request({
+        url: url + "api/settings",
+        method: 'get',
+    })
+}
+
+export function getTdxSettings() {
+    return request({
+        url: url + "api/settings/tdx",
+        method: 'get',
+    })
+}
+
+export function probeTdxServers() {
+    return request({
+        url: url + "api/settings/tdx/probe",
+        method: 'post',
+        headers: {
+            'Content-Type': 'application/json'
+        },
+    })
+}

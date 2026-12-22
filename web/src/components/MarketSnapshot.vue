@@ -351,7 +351,14 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", resizeTable);
 });
 
-defineExpose({ fetchData });
+function syncLatestAndFetch(newLatestDate?: string) {
+  if (newLatestDate) {
+    selectedDate.value = newLatestDate;
+  }
+  fetchData();
+}
+
+defineExpose({ fetchData, syncLatestAndFetch });
 </script>
 
 <style scoped lang="scss">
