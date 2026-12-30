@@ -1,0 +1,72 @@
+# 40f 升级版筹码与价量因子库（CN / US / HK 通用、纯无量纲、去大右尾、零未来泄漏）
+# 基于 factors_cost_40f_damped.yaml 升级，改进 6 个核心因子以消除两点法路径盲与无界大右尾：
+#   - COST_AVG_CHG5/20/60：升级为个股自身波动率标准化全路径因子（MA5_20_Z / Z20 / Z60），右尾从 7~29x 降至 1.2~2.3x
+#   - COST_AVG_ABOVE_MIN20：升级为有界倒数 Min($weight_avg, 20) / $weight_avg ∈ (0, 1]，右尾 41.1x → 0x
+#   - DECR_250：分子升级为有界回撤 (1 - $close / Max($high, 250)) ∈ [0, 1) 再除 D20，Max 423 → 9.77
+#   - CYQ_FS_AVG_GAP：分母升级为对称和 Abs(f) + Abs(s) 再除 D20，Max 8.6 → 3.01
+#   - COST_AVG_LOW90_DIST：保留天然有界 (0, 10) 的 D20 阻尼版（谷底防飞刀锚）
+# 配套标签 label_expr（CSRankNorm）：
+#   (Ref(Mean($open, 3), -12)/Ref($open, -1) - 1) - 0.50 * Greater(1 - Ref(Min($low, 11), -11)/(Ref($open, -1) + 1e-12), 0)
+# 阻尼分母 D20 = Mean(Power(Greater(Ref($close, 1) / ($close + 1e-12) - 1, 0), 2), 20) * 500 + 0.10
+
+# --- 一、获利盘（3 个） ---
+COST_WINNER_RATIO: "Less(Greater($winner_rate, 0), 100) / 100"
+COST_WINNER_STD20: "Std(Less(Greater($winner_rate, 0), 100), 20) / 100"
+COST_WINNER_POS60: "($winner_rate - Min($winner_rate, 60)) / (Max($winner_rate, 60) - Min($winner_rate, 60) + 1e-12)"
+
+# --- 二、成本分布形态（4 个；COST_AVG_LOW90_DIST 施加 D20 阻尼） ---
+COST_AVG_LOW90_DIST: "(($weight_avg - $cost_5pct) / (Abs($weight_avg) + 1e-12)) / (Mean(Power(Greater(Ref($close, 1) / ($close + 1e-12) - 1, 0), 2), 20) * 500 + 0.10)"
+COST_AVG_HIGH90_DIST: "($cost_95pct - $weight_avg) / (Abs($weight_avg) + 1e-12)"
+COST_ASYM90: "($cost_95pct + $cost_5pct - 2 * $cost_50pct) / (Greater($cost_95pct - $cost_5pct, 0.005 * Abs($cost_50pct)) + 1e-12)"
+COST_ASYM70: "($cost_85pct + $cost_15pct - 2 * $cost_50pct) / (Greater($cost_85pct - $cost_15pct, 0.005 * Abs($cost_50pct)) + 1e-12)"
+
+# --- 三、滚动窗口成本位置（4 个） ---
+COST_RSV250: "($weight_avg - Min($cost_5pct, 250)) / (Greater(Max($cost_95pct, 250) - Min($cost_5pct, 250), 0.005 * Abs($cost_50pct)) + 1e-12)"
+COST_RSV500: "($weight_avg - Min($cost_5pct, 500)) / (Greater(Max($cost_95pct, 500) - Min($cost_5pct, 500), 0.005 * Abs($cost_50pct)) + 1e-12)"
+COST_SPAN250: "(Max($cost_95pct, 250) - Min($cost_5pct, 250)) / (Abs(Max($cost_95pct, 250)) + 1e-12)"
+COST_WIDTH90_SPAN250_RATIO: "($cost_95pct - $cost_5pct) / (Greater(Max($cost_95pct, 250) - Min($cost_5pct, 250), 0.005 * Abs($cost_95pct)) + 1e-12)"
+
+# --- 四、现价相对筹码成本偏离（2 个） ---
+#COST_CLOSE_POS90: "($close - $cost_5pct) / (Greater($cost_95pct - $cost_5pct, 0.005 * Abs($cost_50pct)) + 1e-12)"
+COST_OVERHEAD_85: "($cost_85pct - $close) / (Abs($close) + 1e-12)"
+
+# --- 五、筹码动态迁移（7 个；COST_AVG_CHG5/20/60 升级为自身波动率标准化全路径 Z-score） ---
+COST_AVG_CHG5: "(Mean($weight_avg, 5) - Mean($weight_avg, 20)) / (Std($weight_avg, 20) + 1e-12)"
+COST_AVG_CHG20: "($weight_avg - Mean($weight_avg, 20)) / (Std($weight_avg, 20) + 1e-12)"
+COST_AVG_CHG60: "($weight_avg - Mean($weight_avg, 60)) / (Std($weight_avg, 60) + 1e-12)"
+COST_WIDTH70_CHG20: "(($cost_85pct - $cost_15pct) / (Abs($cost_85pct) + 1e-12)) - Ref(($cost_85pct - $cost_15pct) / (Abs($cost_85pct) + 1e-12), 20)"
+COST_WIDTH70_POS250: "((($cost_85pct - $cost_15pct) / (Abs($cost_85pct) + 1e-12)) - Min(($cost_85pct - $cost_15pct) / (Abs($cost_85pct) + 1e-12), 250)) / (Max(($cost_85pct - $cost_15pct) / (Abs($cost_85pct) + 1e-12), 250) - Min(($cost_85pct - $cost_15pct) / (Abs($cost_85pct) + 1e-12), 250) + 1e-12)"
+#COST_CUM_TURN_60: "$cum_turnover - Ref($cum_turnover, 60)"
+COST_MEAN_TURN_60: "Mean($turnover_rate_f, 60)"
+#COST_CUM_TURN_60_DIFF: "($cum_turnover - Ref($cum_turnover, 60)) / ($cum_turnover - Ref($cum_turnover, 250) + 1e-12)"
+#COST_CUM_TURN_5_DIFF: "($cum_turnover - Ref($cum_turnover, 5)) / ($cum_turnover - Ref($cum_turnover, 20) + 1e-12)"
+COST_CUM_TURN_ACC: "($cum_turnover - Ref($cum_turnover, 20) + 1e-12) / (($cum_turnover - Ref($cum_turnover, 60)) / 3 + 1e-12)"
+
+# --- 六、多尺度衰减博弈（6 个；CYQ_FS_AVG_GAP 施加 D20 阻尼） ---
+#CYQ_FS_WINNER_DIFF: "(Less(Greater($cyq_f_winner_rate, 0), 100) - Less(Greater($cyq_s_winner_rate, 0), 100)) / 100"
+CYQ_FS_AVG_GAP: "(($cyq_f_weight_avg - $cyq_s_weight_avg) / (Abs($cyq_f_weight_avg) + Abs($cyq_s_weight_avg) + 1e-12)) / (Mean(Power(Greater(Ref($close, 1) / ($close + 1e-12) - 1, 0), 2), 20) * 500 + 0.10)"
+CYQ_FS_WIDTH_RATIO: "(($cyq_f_cost_85pct - $cyq_f_cost_15pct) / (Abs($cyq_f_cost_85pct) + 1e-12) + 0.01) / (($cyq_s_cost_85pct - $cyq_s_cost_15pct) / (Abs($cyq_s_cost_85pct) + 1e-12) + 0.01)"
+CYQ_F_CLOSE_50_BIAS: "($close - $cyq_f_cost_50pct) / (Abs($cyq_f_cost_50pct) + 1e-12)"
+CYQ_F_WIDTH70: "($cyq_f_cost_85pct - $cyq_f_cost_15pct) / (Abs($cyq_f_cost_85pct) + 1e-12)"
+#CYQ_F_WINNER_DEV20: "(Less(Greater($cyq_f_winner_rate, 0), 100) - Mean(Less(Greater($cyq_f_winner_rate, 0), 100), 20)) / 100"
+
+# --- 七、加权平均成本走向与钝化（5 个） ---
+COST_AVG_STD20: "Std($weight_avg, 20) / (Abs($weight_avg) + 1e-12)"
+COST_AVG_ABOVE_MIN20: "Min($weight_avg, 20) / ($weight_avg + 1e-12)"
+COST_AVG_DECEL20: "($weight_avg / (Ref($weight_avg, 20) + 1e-12) - 1) - (Ref($weight_avg, 20) / (Ref($weight_avg, 40) + 1e-12) - 1)"
+COST_AVG_IDXMIN120: "IdxMin($weight_avg, 120) / 120"
+#COST_AVG_RESI20: "Resi($weight_avg, 20) / (Abs($weight_avg) + 1e-12)"
+
+# --- 八、价格振幅位置与波动收敛（5 个；DECR_250 有界回撤分子 + D20 阻尼） ---
+INCR_250: "$close / (Min($low, 250) + 1e-12)"
+INCR_750: "$close / (Min($low, 750) + 1e-12)"
+DECR_250: "(1 - $close / (Max($high, 250) + 1e-12)) / (Mean(Power(Greater(Ref($close, 1) / ($close + 1e-12) - 1, 0), 2), 20) * 500 + 0.10)"
+DECR_750: "Max($high, 750) / ($close + 1e-12)"
+PRICE_AMP_RATIO_20_250: "(Mean(($high - $low) / ($close + 1e-12), 20) + 1e-6) / (Mean(($high - $low) / ($close + 1e-12), 250) + 1e-6)"
+
+
+# --- 九、短中期阻尼均值回归与换手/均线带（4 个） ---
+MA60_DAMPED: "(Mean($close, 60) / ($close + 1e-12) - 1) / (Mean(Power(Greater(Ref($close, 1) / ($close + 1e-12) - 1, 0), 2), 20) * 500 + 0.10)"
+TURNOVER_POS30: "($turnover - Min($turnover, 30)) / (Max($turnover, 30) - Min($turnover, 30) + 1e-12)"
+TURNOVER_MA5_DEV60_R: "Mean($turnover, 5) / (Mean($turnover, 60) + 1e-12)"
+MA_BAND_5_20_60: "(Greater(Greater(Mean($close, 5), Mean($close, 20)), Mean($close, 60)) - Less(Less(Mean($close, 5), Mean($close, 20)), Mean($close, 60))) / ((Mean($close, 5) + Mean($close, 20) + Mean($close, 60)) / 3)"
