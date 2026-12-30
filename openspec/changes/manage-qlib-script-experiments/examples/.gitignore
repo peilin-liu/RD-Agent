@@ -1,0 +1,2 @@
+# Protocol fixtures, not runtime logs.
+!qrun-result-*.log
