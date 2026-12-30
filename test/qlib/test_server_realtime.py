@@ -1635,6 +1635,226 @@ class RealtimeAuditAndIntegrityTests(unittest.TestCase):
                 self.assertFalse(handoff_df.empty)
                 self.assertAlmostEqual(float(handoff_df.loc[(pd.Timestamp("2026-12-21"), "002241.SZ"), "$close/$factor"]), 100.0)
 
+    def test_csindex_gzip_decompression_client_pool_reuse_and_incremental_1m_cache(self):
+        from datetime import datetime
+        import gzip
+        import json
+        from rdagent.log.server.realtime.tdx_provider import _resolve_1m_request_count
+
+        # 1. Verify fetch_csindex_realtime_quote sends Accept-Encoding: gzip and decompresses gzipped JSON
+        cs_payload = {
+            "code": 200,
+            "data": {
+                "intraDayHeader": {
+                    "indexCode": "932000",
+                    "tradeDate": "2026-12-28",
+                    "tradeTime": "14:35:00",
+                    "openToday": 2463.93,
+                    "closePre": 2479.69,
+                    "current": 2467.33,
+                    "tradingVol": 20630982111.0,
+                    "tradingValue": 2267.84,
+                },
+                "intraDayPerfList": [
+                    {"high": 2506.08, "low": 2454.33},
+                    {"high": 2480.00, "low": 2460.00},
+                ],
+            },
+        }
+        gz_bytes = gzip.compress(json.dumps(cs_payload).encode("utf-8"))
+        seen_headers: dict[str, str] = {}
+
+        class _FakeResp:
+            headers = {"Content-Encoding": "gzip"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return gz_bytes
+
+        def _fake_urlopen(req, timeout=3.0):
+            seen_headers.update({k.lower(): v for k, v in req.header_items()})
+            return _FakeResp()
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            q = rt.fetch_csindex_realtime_quote("932000", "2026-12-28")
+        self.assertIsNotNone(q)
+        self.assertEqual(seen_headers.get("accept-encoding"), "gzip")
+        self.assertAlmostEqual(q["high"], 2506.08, places=6)
+        self.assertAlmostEqual(q["low"], 2454.33, places=6)
+        self.assertAlmostEqual(q["close"], 2467.33, places=6)
+        self.assertAlmostEqual(q["vol_shares"], 20630982111.0, places=2)
+
+        # 2. Verify warm client pool reuse, decimal pre-seeding, LRU eviction, and cooldown eviction
+        created_clients: list[Mock] = []
+
+        def _fake_from_hosts(hosts, **kwargs):
+            cli = Mock()
+            cli.hosts = tuple(hosts)
+            cli._decimal_cache = {}
+            cli._decimal_markets = set()
+            cli._cache_security_rows = Mock(
+                side_effect=lambda rows: cli._decimal_cache.update(
+                    {r.full_code: r.decimal for r in rows}
+                )
+            )
+            created_clients.append(cli)
+            return cli
+
+        rot = rt.TDXServerRotator(window_size=4, max_pooled_clients=4)
+        fake_code_client = Mock()
+        fake_code_client.codes.all_markets.return_value = [
+            Mock(full_code="sz000001", decimal=2, volume_ratio_base=1200.0),
+            Mock(full_code="sh600519", decimal=2, volume_ratio_base=300.0),
+        ]
+        filtered, vbase = rot.filter_live_codes_with_vol_base(fake_code_client, ["sz000001", "sh600519", "bj999999"])
+        self.assertEqual(filtered, ["sz000001", "sh600519"])
+        self.assertAlmostEqual(vbase["sz000001"], 1200.0)
+
+        with patch("eltdx.TdxClient.from_hosts", side_effect=_fake_from_hosts):
+            c1, reused1 = rot.acquire_host_client("10.0.0.1:7709", connections_per_server=3)
+            self.assertFalse(reused1)
+            self.assertEqual(c1._decimal_cache["sz000001"], 2)
+            self.assertEqual(c1._decimal_markets, {"sh", "sz", "bj"})
+
+            c1_again, reused2 = rot.acquire_host_client("10.0.0.1:7709", connections_per_server=3)
+            self.assertTrue(reused2)
+            self.assertIs(c1_again, c1)
+            self.assertEqual(len(created_clients), 1)
+
+            # Cooling down a host immediately evicts and closes its pooled client
+            rot.mark_cooldown(["10.0.0.1:7709"], seconds=60.0)
+            c1.close.assert_called_once()
+            rot.close_all_clients()
+
+        # 3. Verify incremental same-day 1m bar merge & tail count resolution
+        t_1000 = datetime(2026, 12, 28, 10, 0)
+        t_1001 = datetime(2026, 12, 28, 10, 1)
+        t_1002 = datetime(2026, 12, 28, 10, 2)
+        rot.merge_cached_intraday_1m(
+            "2026-12-28",
+            {"000001.SZ": [(t_1000, 12.0, 12.05), (t_1001, 12.05, 12.06)]},
+            session_el_mins=31.0,
+        )
+        # Incremental update overwrites partial 10:01 bar with finalized close 12.10 and appends 10:02
+        merged = rot.merge_cached_intraday_1m(
+            "2026-12-28",
+            {"000001.SZ": [(t_1001, 12.05, 12.10), (t_1002, 12.10, 12.12)]},
+            session_el_mins=32.0,
+        )
+        self.assertEqual(
+            merged["000001.SZ"],
+            [(t_1000, 12.0, 12.05), (t_1001, 12.05, 12.10), (t_1002, 12.10, 12.12)],
+        )
+        cached_map, fetched_el = rot.get_cached_intraday_1m("2026-12-28", ["000001.SZ", "600519.SH"])
+        uncached_s, cached_s, full_cnt, tail_cnt = _resolve_1m_request_count(
+            cached_map, fetched_el, ["000001.SZ", "600519.SH"], session_el_mins=37.0
+        )
+        self.assertEqual(uncached_s, ["600519.SH"])
+        self.assertEqual(cached_s, ["000001.SZ"])
+        self.assertEqual(full_cnt, 45)
+        self.assertEqual(tail_cnt, 13)
+        # Post-close second refresh short-circuits completely when session_el_mins == 240 was already fetched
+        rot.merge_cached_intraday_1m("2026-12-28", {"000001.SZ": [(t_1002, 12.10, 12.12)]}, session_el_mins=240.0)
+        cm_eod, fe_eod = rot.get_cached_intraday_1m("2026-12-28", ["000001.SZ"])
+        self.assertEqual(_resolve_1m_request_count(cm_eod, fe_eod, ["000001.SZ"], session_el_mins=240.0)[:2], ([], []))
+        # Next trading day invalidates previous day's 1m cache
+        self.assertEqual(rot.get_cached_intraday_1m("2026-12-29", ["000001.SZ"]), ({}, {}))
+
+    def test_reload_inherits_unchanged_disk_baseline_and_refresh_elapsed_includes_baseline_wait(self):
+        import os
+        import time as time_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mkt_dir = Path(tmp).resolve()
+            (mkt_dir / "calendars").mkdir()
+            cal_file = mkt_dir / "calendars/day.txt"
+            cal_file.write_text("2026-12-18\n", encoding="utf-8")
+            (mkt_dir / "instruments").mkdir()
+            (mkt_dir / "instruments/all.txt").write_text("002241.SZ\t2010-01-01\t2026-12-18\n", encoding="utf-8")
+            fdir = mkt_dir / "features" / "002241.sz"
+            fdir.mkdir(parents=True)
+            (fdir / "close.day.bin").write_bytes(np.array([0.0, 26.0], dtype="<f4").tobytes())
+
+            bl_obj = self._make_stock_baseline("002241.SZ", ckpt=self._make_valid_ckpt("002241.SZ"))
+            bl_obj.tails["close"] = np.array([26.0], dtype=np.float64)
+            bl_obj.loaded_tail_lens["close"] = 1
+            cached_bl = rt.DiskBaselineSnapshot(
+                disk_last_date="2026-12-18",
+                cal_len=1,
+                day_txt_mtime_ns=cal_file.stat().st_mtime_ns,
+                data_root=mkt_dir,
+                baselines={"002241.SZ": bl_obj},
+                index_pools={},
+                mkt_dir=mkt_dir,
+                ckpt_dir_mtime_ns=0,
+                expected_config_hash=rt.expected_cyq_config_hash("cn"),
+            )
+
+            prov = server.QlibDataProvider.__new__(server.QlibDataProvider)
+            prov.region = "cn"
+            prov.provider_uri = str(mkt_dir)
+            prov.symbols_path = str(mkt_dir)
+            prov.ohlcv_fields = {"close": "$close/$factor"}
+            prov.tech_fields = {}
+            prov.pit_factors = {}
+            prov.pit_overlay_fields = []
+            prov.chips = {}
+            prov._symbols = [{"symbol": "002241.SZ"}]
+            prov._disk_baseline_cache = None
+
+            # 1. Unchanged day.txt & ckpt_dir mtimes -> reload adopts inherited baseline immediately
+            prov._try_adopt_inherited_baseline(cached_bl)
+            self.assertIs(prov._disk_baseline_cache, cached_bl)
+
+            # 2. Updated day.txt mtime -> reload rejects stale inherited baseline so fresh disk data loads
+            st = cal_file.stat()
+            os.utime(cal_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            prov._disk_baseline_cache = None
+            prov._try_adopt_inherited_baseline(cached_bl)
+            self.assertIsNone(prov._disk_baseline_cache)
+
+            # 3. refresh_realtime elapsed_sec MUST include _ensure_disk_baseline() wait duration
+            def _slow_baseline():
+                time_mod.sleep(0.12)
+                return cached_bl
+
+            rt_idx = pd.MultiIndex.from_tuples([(pd.Timestamp("2026-12-21"), "002241.SZ")], names=["date", "instrument"])
+            raw_df = pd.DataFrame([{"close": 27.0, "factor": 1.0, "adjclose": 27.0}], index=rt_idx, dtype=np.float64)
+            expr_df = rt.evaluate_expression_frame(["$close/$factor"], raw_df, {"002241.SZ": bl_obj})
+            fake_ov = rt.RealtimeMemoryOverlay(
+                trade_date="2026-12-21",
+                updated_at="2026-12-21 10:30:00",
+                quote_time="10:30:00",
+                revision=1,
+                stocks_count=1,
+                indices_count=0,
+                cyq_stocks_count=1,
+                cyq_indices_count=0,
+                servers_used=["14.17.75.71:7709"],
+                healthy_servers_total=10,
+                elapsed_sec=0.01,
+                raw_df=raw_df,
+                expr_df=expr_df,
+                baselines={"002241.SZ": bl_obj},
+            )
+            fake_summary = {"status": "success", "region": "cn", "realtime_active": True, "elapsed_sec": 0.01}
+
+            with (
+                patch.object(prov, "_ensure_disk_baseline", side_effect=_slow_baseline),
+                patch("rdagent.log.server.realtime.build_cn_realtime_overlay", return_value=(fake_ov, cached_bl, dict(fake_summary))),
+            ):
+                out = prov.refresh_realtime()
+
+            self.assertGreaterEqual(out["baseline_wait_sec"], 0.11)
+            self.assertGreaterEqual(out["elapsed_sec"], 0.11)
+            self.assertEqual(out["realtime"]["elapsed_sec"], out["elapsed_sec"])
+            self.assertEqual(fake_ov.elapsed_sec, out["elapsed_sec"])
+
 
 if __name__ == "__main__":
     unittest.main()

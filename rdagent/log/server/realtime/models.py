@@ -84,6 +84,11 @@ def expected_cyq_config_hash(region: str = "cn") -> str:
     return str(config_for_region(region.lower()).config_hash)
 
 
+def cyq_scales_for_region(region: str = "cn") -> tuple[ScaleSpec, ...]:
+    """Return authoritative multi-scale CYQ specs configured for ``region``."""
+    return tuple(config_for_region(region.lower()).scales)
+
+
 @dataclass(frozen=True)
 class TDXShareCapitalRecord:
     """Live daily share capital, valuation, and 5d volume base fetched directly from Tongdaxin.
@@ -183,6 +188,7 @@ class SymbolDiskBaseline:
     last_traded_date: str = ""
     loaded_tail_lens: dict[str, int] = field(default_factory=dict)
     ckpt_path: Path | None = None
+    last_ps: float = float("nan")
 
 
 @dataclass

@@ -113,6 +113,45 @@ def _is_valid_market_quote_time(qt: Any) -> bool:
     return isinstance(qt, dt_time) and dt_time(9, 15) <= qt <= dt_time(16, 0)
 
 
+def _is_traded_snapshot(snap: Any) -> bool:
+    return (
+        int(snap.total_hand) > 0
+        and float(snap.last_price) > 0.0
+        and float(snap.open_price) > 0.0
+        and float(snap.high_price) > 0.0
+        and float(snap.low_price) > 0.0
+    )
+
+
+def _resolve_session_clock_from_snapshots(
+    snaps_by_sym: dict[str, Any],
+    baseline: DiskBaselineSnapshot,
+    index_symbols: set[str],
+    initial_quote_clock: str,
+) -> tuple[bool, dt_time | None, str, float]:
+    """Scan snapshots once to resolve the dominant session clock and elapsed trading minutes."""
+    equity_qts: list[dt_time] = []
+    has_traded_snapshot = False
+    for sym_u, snap in snaps_by_sym.items():
+        if int(snap.total_hand) <= 0 or float(snap.last_price) <= 0.0:
+            continue
+        has_traded_snapshot = True
+        bl = baseline.baselines.get(sym_u)
+        is_idx = sym_u in index_symbols or (bl is not None and bl.is_index)
+        if is_idx:
+            continue
+        qt = getattr(snap, "quote_time", None)
+        if _is_valid_market_quote_time(qt):
+            equity_qts.append(qt)
+
+    if not has_traded_snapshot:
+        return False, None, initial_quote_clock, 240.0
+
+    session_qt = resolve_dominant_session_quote_time(equity_qts, fallback_clock=initial_quote_clock)
+    session_el_mins = elapsed_trading_minutes(session_qt)
+    return True, session_qt, session_qt.strftime("%H:%M:%S"), session_el_mins
+
+
 def _aggregate_pool_traded_volume_amount(
     pool_members: list[str],
     samples_by_sym: dict[str, ConstituentRealtimeSample],
@@ -138,6 +177,7 @@ def _process_tdx_snapshots(
     initial_quote_clock: str,
     require_tdx_shares: bool = True,
     expected_equity_syms: set[str] | frozenset[str] | None = None,
+    checkpoints_preverified: bool = False,
 ) -> tuple[dict[str, dict[str, float]], dict[str, ConstituentRealtimeSample], int, int, int, str, float]:
     """Convert raw TDX snapshots + live TDX share capital/valuation into Qlib rows and samples."""
     if expected_equity_syms:
@@ -156,27 +196,13 @@ def _process_tdx_snapshots(
 
     # First pass: collect valid traded equity quote timestamps and resolve the dominant session clock
     # (rejecting isolated residual 15:00 outliers mixed into an intraday batch).
-    equity_qts: list[dt_time] = []
-    has_traded_snapshot = False
-    for sym_u, snap in snaps_by_sym.items():
-        if int(snap.total_hand) <= 0 or float(snap.last_price) <= 0.0:
-            continue
-        has_traded_snapshot = True
-        bl = baseline.baselines.get(sym_u)
-        is_idx = sym_u in index_symbols or (bl is not None and bl.is_index)
-        if is_idx:
-            continue
-        qt = getattr(snap, "quote_time", None)
-        if _is_valid_market_quote_time(qt):
-            equity_qts.append(qt)
-
-    if not has_traded_snapshot:
+    has_traded_snapshot, session_qt, latest_qt_str, session_el_mins = _resolve_session_clock_from_snapshots(
+        snaps_by_sym, baseline, index_symbols, initial_quote_clock
+    )
+    if not has_traded_snapshot or session_qt is None:
         return raw_rows, samples_by_sym, 0, 0, 0, initial_quote_clock, 240.0
 
-    session_qt = resolve_dominant_session_quote_time(equity_qts, fallback_clock=initial_quote_clock)
     session_min = session_qt.hour * 60 + session_qt.minute
-    session_el_mins = elapsed_trading_minutes(session_qt)
-    latest_qt_str = session_qt.strftime("%H:%M:%S")
 
     for sym_u, snap in snaps_by_sym.items():
         open_nom = float(snap.open_price)
@@ -246,13 +272,16 @@ def _process_tdx_snapshots(
 
         valid_ckpt = None
         if bl is not None:
-            valid_ckpt = require_valid_stock_checkpoint(
-                bl,
-                disk_last_date=baseline.disk_last_date,
-                expected_config_hash=baseline.expected_config_hash,
-                expected_region="cn",
-                verify_file_exists=True,
-            )
+            if checkpoints_preverified and bl.ckpt is not None:
+                valid_ckpt = bl.ckpt
+            else:
+                valid_ckpt = require_valid_stock_checkpoint(
+                    bl,
+                    disk_last_date=baseline.disk_last_date,
+                    expected_config_hash=baseline.expected_config_hash,
+                    expected_region="cn",
+                    verify_file_exists=True,
+                )
 
         adj = resolve_equity_adjustment_and_shares(
             close_nom=close_nom,
@@ -318,6 +347,83 @@ def _process_tdx_snapshots(
     return raw_rows, samples_by_sym, stocks_updated, indices_updated, cyq_stocks_updated, latest_qt_str, session_el_mins
 
 
+def _fetch_csi_official_quotes(
+    csi_candidates: list[str],
+    baseline: DiskBaselineSnapshot,
+    trade_date: str,
+) -> dict[str, dict[str, Any]]:
+    """Concurrently fetch official CSIndex intraday/daily quotes for ``.CSI`` benchmark symbols."""
+    if not csi_candidates:
+        return {}
+    csi_fetched: dict[str, dict[str, Any]] = {}
+
+    def _fetch_one_csi(sym_csi: str) -> tuple[str, dict[str, Any] | None]:
+        code6 = sym_csi.split(".")[0]
+        bl_c = baseline.baselines.get(sym_csi)
+        prev_n = (
+            (bl_c.last_close_qlib / bl_c.last_factor)
+            if (bl_c is not None and bl_c.last_factor > 0 and math.isfinite(bl_c.last_close_qlib))
+            else 0.0
+        )
+        return sym_csi, fetch_csindex_realtime_quote(code6, trade_date, prev_nom_fallback=prev_n)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(csi_candidates))) as ex:
+        for sym_csi, q_dict in ex.map(_fetch_one_csi, csi_candidates):
+            if q_dict is not None:
+                csi_fetched[sym_csi] = q_dict
+    return csi_fetched
+
+
+def _prefetch_missing_benchmark_inputs(
+    *,
+    snaps_by_sym: dict[str, Any],
+    baseline: DiskBaselineSnapshot,
+    index_symbols: set[str],
+    trade_date: str,
+    session_el_mins: float,
+    rotator: TDXServerRotator,
+    preferred_hosts: list[str] | None = None,
+    extra_tdx_hosts: list[str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[tuple[Any, float, float]]]]:
+    """Fetch official CSIndex quotes + fallback 1m constituent bars concurrently with CPU CYQ advancement."""
+    all_target_indices = sorted(set(index_symbols) | set(baseline.index_pools.keys()))
+    missing_indices = [
+        s
+        for s in all_target_indices
+        if s not in snaps_by_sym or not _is_traded_snapshot(snaps_by_sym[s])
+    ]
+    if not missing_indices:
+        return {}, {}
+
+    csi_candidates = [s for s in missing_indices if s.endswith(".CSI") and len(s.split(".")[0]) == 6]
+    csi_fetched = _fetch_csi_official_quotes(csi_candidates, baseline, trade_date)
+
+    need_synth_indices = [
+        idx_s for idx_s in missing_indices if idx_s not in csi_fetched and baseline.index_pools.get(idx_s)
+    ]
+    intraday_1m_by_sym: dict[str, list[tuple[Any, float, float]]] = {}
+    if need_synth_indices and session_el_mins > 1.0:
+        sym_to_tdx: dict[str, str] = {}
+        for idx_s in need_synth_indices:
+            for m_sym in baseline.index_pools.get(idx_s, []):
+                su = m_sym.upper()
+                snap_m = snaps_by_sym.get(su)
+                if snap_m is not None and _is_traded_snapshot(snap_m) and su not in sym_to_tdx:
+                    tc = qlib_symbol_to_tdx(su)
+                    if tc:
+                        sym_to_tdx[su] = tc
+        if sym_to_tdx:
+            intraday_1m_by_sym = fetch_tdx_intraday_1m_bars(
+                rotator=rotator,
+                sym_to_tdx=sym_to_tdx,
+                trade_date=trade_date,
+                extra_tdx_hosts=extra_tdx_hosts,
+                preferred_hosts=preferred_hosts,
+                session_el_mins=session_el_mins,
+            )
+    return csi_fetched, intraday_1m_by_sym
+
+
 def _populate_missing_benchmark_bars(
     *,
     raw_rows: dict[str, dict[str, float]],
@@ -328,6 +434,9 @@ def _populate_missing_benchmark_bars(
     session_el_mins: float,
     rotator: TDXServerRotator,
     extra_tdx_hosts: list[str] | None = None,
+    preferred_hosts: list[str] | None = None,
+    prefetched_csi: dict[str, dict[str, Any]] | None = None,
+    prefetched_intraday_1m: dict[str, list[tuple[Any, float, float]]] | None = None,
 ) -> tuple[int, dict[str, str]]:
     """Fetch official CSIndex quotes for non-TDX ``.CSI`` indices, falling back to 1m-curve constituent synthesis."""
     all_target_indices = sorted(set(index_symbols) | set(baseline.index_pools.keys()))
@@ -335,28 +444,18 @@ def _populate_missing_benchmark_bars(
     if not missing_indices:
         return 0, {}
 
-    csi_candidates = [s for s in missing_indices if s.endswith(".CSI") and len(s.split(".")[0]) == 6]
-    csi_fetched: dict[str, dict[str, Any]] = {}
-    if csi_candidates:
-        def _fetch_one_csi(sym_csi: str) -> tuple[str, dict[str, Any] | None]:
-            code6 = sym_csi.split(".")[0]
-            bl_c = baseline.baselines.get(sym_csi)
-            prev_n = (
-                (bl_c.last_close_qlib / bl_c.last_factor)
-                if (bl_c is not None and bl_c.last_factor > 0 and math.isfinite(bl_c.last_close_qlib))
-                else 0.0
-            )
-            return sym_csi, fetch_csindex_realtime_quote(code6, trade_date, prev_nom_fallback=prev_n)
-
-        with ThreadPoolExecutor(max_workers=min(4, len(csi_candidates))) as ex:
-            for sym_csi, q_dict in ex.map(_fetch_one_csi, csi_candidates):
-                if q_dict is not None:
-                    csi_fetched[sym_csi] = q_dict
+    if prefetched_csi is not None:
+        csi_fetched = prefetched_csi
+    else:
+        csi_candidates = [s for s in missing_indices if s.endswith(".CSI") and len(s.split(".")[0]) == 6]
+        csi_fetched = _fetch_csi_official_quotes(csi_candidates, baseline, trade_date)
 
     need_synth_indices = [idx_s for idx_s in missing_indices if idx_s not in csi_fetched and baseline.index_pools.get(idx_s)]
-    intraday_1m_by_sym: dict[str, list[tuple[Any, float, float]]] = {}
+    intraday_1m_by_sym: dict[str, list[tuple[Any, float, float]]] = (
+        dict(prefetched_intraday_1m) if prefetched_intraday_1m is not None else {}
+    )
     need_1m = session_el_mins > 1.0
-    if need_synth_indices and need_1m:
+    if need_synth_indices and need_1m and prefetched_intraday_1m is None:
         sym_to_tdx: dict[str, str] = {}
         for idx_s in need_synth_indices:
             for m_sym in baseline.index_pools.get(idx_s, []):
@@ -372,6 +471,8 @@ def _populate_missing_benchmark_bars(
                 sym_to_tdx=sym_to_tdx,
                 trade_date=trade_date,
                 extra_tdx_hosts=extra_tdx_hosts,
+                preferred_hosts=preferred_hosts,
+                session_el_mins=session_el_mins,
             )
 
     added = 0
@@ -520,23 +621,51 @@ def build_cn_realtime_overlay(
             },
         )
 
-    (
-        raw_rows,
-        samples_by_sym,
-        stocks_updated,
-        indices_updated,
-        cyq_stocks_updated,
-        latest_qt_str,
-        session_el_mins,
-    ) = _process_tdx_snapshots(
-        snaps_by_sym=fetched.snaps_by_sym,
-        shares_by_sym=fetched.shares_by_sym,
-        baseline=baseline,
-        index_symbols=index_symbols,
-        initial_quote_clock=fetched.quote_clock,
-        require_tdx_shares=True,
-        expected_equity_syms=fetched.active_equity_syms,
+    # Overlap official CSIndex HTTP + fallback TDX 1m-bar network I/O with 5,500-stock CPU CYQ advancement
+    has_traded_pre, _, _, pre_el_mins = _resolve_session_clock_from_snapshots(
+        fetched.snaps_by_sym, baseline, index_symbols, fetched.quote_clock
     )
+    prefetched_csi: dict[str, dict[str, Any]] | None = None
+    prefetched_1m: dict[str, list[tuple[Any, float, float]]] | None = None
+
+    with ThreadPoolExecutor(max_workers=1) as bg_pool:
+        idx_future = (
+            bg_pool.submit(
+                _prefetch_missing_benchmark_inputs,
+                snaps_by_sym=fetched.snaps_by_sym,
+                baseline=baseline,
+                index_symbols=index_symbols,
+                trade_date=fetched.trade_date,
+                session_el_mins=pre_el_mins,
+                rotator=rotator,
+                preferred_hosts=fetched.selected_hosts,
+                extra_tdx_hosts=extra_tdx_hosts,
+            )
+            if has_traded_pre
+            else None
+        )
+
+        (
+            raw_rows,
+            samples_by_sym,
+            stocks_updated,
+            indices_updated,
+            cyq_stocks_updated,
+            latest_qt_str,
+            session_el_mins,
+        ) = _process_tdx_snapshots(
+            snaps_by_sym=fetched.snaps_by_sym,
+            shares_by_sym=fetched.shares_by_sym,
+            baseline=baseline,
+            index_symbols=index_symbols,
+            initial_quote_clock=fetched.quote_clock,
+            require_tdx_shares=True,
+            expected_equity_syms=fetched.active_equity_syms,
+            checkpoints_preverified=True,
+        )
+
+        if idx_future is not None:
+            prefetched_csi, prefetched_1m = idx_future.result()
 
     for idx_sym, pool_members in baseline.index_pools.items():
         if idx_sym in raw_rows:
@@ -558,6 +687,9 @@ def build_cn_realtime_overlay(
         session_el_mins=session_el_mins,
         rotator=rotator,
         extra_tdx_hosts=extra_tdx_hosts,
+        preferred_hosts=fetched.selected_hosts,
+        prefetched_csi=prefetched_csi,
+        prefetched_intraday_1m=prefetched_1m,
     )
     indices_updated += added_idx
 

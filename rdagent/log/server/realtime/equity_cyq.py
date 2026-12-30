@@ -49,6 +49,8 @@ def advance_stock_multiscale_one_day(
     vwap_qlib: float,
     turnover_frac: float,
     scale_K: float,
+    *,
+    scales: tuple[ScaleSpec, ...] | None = None,
 ) -> tuple[dict[str, float], dict[str, ScaleState]]:
     """Advance all configured CYQ scales by 1 session via ``tools.data.cyq.engine.advance_cyq_multiscale_one_day``."""
     return advance_cyq_multiscale_one_day(
@@ -59,7 +61,7 @@ def advance_stock_multiscale_one_day(
         vwap_qlib=vwap_qlib,
         turnover_frac=turnover_frac,
         scale_K=scale_K,
-        scales=CYQ_SCALES,
+        scales=scales if scales is not None else CYQ_SCALES,
         step=DEFAULT_LOG_STEP,
         tri_weight=DEFAULT_TRI_WEIGHT,
     )

@@ -3,6 +3,7 @@ import os
 import random
 import re
 import threading
+import time
 import csv
 import traceback
 from urllib.parse import quote as url_quote
@@ -1014,7 +1015,7 @@ class QlibDataProvider:
     _view_lock = None
     _disk_batch_cache = None
 
-    def __init__(self, region: str):
+    def __init__(self, region: str, inherited_baseline=None):
         from rdagent.core.region_config import get_region_config
         from rdagent.log.server.screening import ScreeningSnapshotCache
 
@@ -1046,8 +1047,10 @@ class QlibDataProvider:
         self._init_qlib()
         self._load_symbols()
         self.current_view()
-        if self.region == "cn":
-            self._start_realtime_prewarm()
+        if self.region in ("cn", "hk"):
+            self._try_adopt_inherited_baseline(inherited_baseline)
+            if self._disk_baseline_cache is None:
+                self._start_realtime_prewarm()
 
     def _verify_data_dir(self) -> None:
         p = Path(self.provider_uri)
@@ -1265,6 +1268,62 @@ class QlibDataProvider:
             self._disk_baseline_cache = baseline
             return baseline
 
+    def _try_adopt_inherited_baseline(self, candidate) -> None:
+        """Reuse a prior provider's in-memory disk baseline across reload when disk mtimes & universe still match."""
+        if candidate is None or self.region not in ("cn", "hk"):
+            return
+        try:
+            from rdagent.log.server.realtime import ensure_baseline_rolling_tails
+
+            mkt_dir = Path(self.provider_uri).resolve()
+            if getattr(candidate, "mkt_dir", None) != mkt_dir:
+                return
+            cal_file = mkt_dir / "calendars" / "day.txt"
+            cal_mtime = cal_file.stat().st_mtime_ns
+            data_root = mkt_dir.parents[2] if len(mkt_dir.parents) >= 3 else mkt_dir
+            ckpt_dir = data_root / "state" / "cyq_daily" / self.region.lower()
+            ckpt_mtime = ckpt_dir.stat().st_mtime_ns if ckpt_dir.is_dir() else 0
+            if (
+                candidate.day_txt_mtime_ns != cal_mtime
+                or getattr(candidate, "ckpt_dir_mtime_ns", 0) != ckpt_mtime
+            ):
+                return
+
+            all_syms, index_syms, configured_exprs = self._realtime_universe_and_exprs()
+            cached_equities = {s for s, bl in candidate.baselines.items() if not bl.is_index} | set(
+                getattr(candidate, "missing_symbols", ()) or ()
+            )
+            target_equities = {s.upper() for s in all_syms if s.upper() not in index_syms}
+            target_indices_on_disk = {
+                s.upper() for s in index_syms if (mkt_dir / "features" / s.lower()).is_dir()
+            }
+            cached_indices = {s for s, bl in candidate.baselines.items() if bl.is_index}
+            if cached_equities != target_equities or cached_indices != target_indices_on_disk:
+                return
+
+            new_pools: dict[str, list[str]] = {}
+            cat_path = benchmark_catalog_path(self.symbols_path, self.region)
+            if cat_path.is_file():
+                with cat_path.open("r", encoding="utf-8-sig", newline="") as f:
+                    for row in csv.DictReader(f):
+                        idx_sym = (row.get("symbol") or "").strip().upper()
+                        pool_name = (row.get("pool") or "").strip()
+                        if idx_sym and pool_name and idx_sym not in new_pools:
+                            members = self._read_instruments(pool_name)
+                            if members:
+                                new_pools[idx_sym] = [m["symbol"].upper() for m in members if m.get("symbol")]
+            candidate.index_pools = new_pools
+
+            ensure_baseline_rolling_tails(
+                candidate.baselines,
+                candidate.mkt_dir,
+                candidate.cal_len,
+                configured_exprs,
+            )
+            self._disk_baseline_cache = candidate
+        except Exception as exc:
+            app.logger.debug(f"Skipping inherited disk baseline on reload: {exc}")
+
     def _start_realtime_prewarm(self) -> None:
         """Warm read-only CYQ disk baseline in background without touching Qlib or network."""
         def _bg() -> None:
@@ -1273,12 +1332,13 @@ class QlibDataProvider:
             except (OSError, ValueError) as exc:
                 app.logger.warning(f"Realtime baseline prewarm failed: {exc}")
 
-        threading.Thread(target=_bg, name="cn-realtime-prewarm", daemon=True).start()
+        threading.Thread(target=_bg, name=f"{self.region}-realtime-prewarm", daemon=True).start()
 
     def refresh_realtime(self) -> dict:
         """Fetch live TDX quotes + unified CYQ into memory and publish overlay/anchors/cache atomically."""
-        from rdagent.log.server.realtime import build_cn_realtime_overlay
+        from rdagent.log.server.realtime import build_realtime_overlay
 
+        t_req_start = time.perf_counter()
         lock = getattr(self, "_realtime_lock", None)
         if lock is None:
             lock = threading.Lock()
@@ -1286,12 +1346,13 @@ class QlibDataProvider:
 
         with lock:
             baseline = self._ensure_disk_baseline()
+            baseline_wait_sec = round(time.perf_counter() - t_req_start, 3)
             all_syms, index_syms, configured_exprs = self._realtime_universe_and_exprs()
             prev_view = self.current_view()
             prev_ov = prev_view.overlay
             prev_rev = prev_ov.revision if prev_ov is not None else 0
 
-            overlay, baseline, summary = build_cn_realtime_overlay(
+            overlay, baseline, summary = build_realtime_overlay(
                 provider_uri=self.provider_uri,
                 symbols_path=self.symbols_path,
                 region=self.region,
@@ -1303,8 +1364,16 @@ class QlibDataProvider:
                 previous_revision=prev_rev,
             )
             self._disk_baseline_cache = baseline
+            total_elapsed = round(time.perf_counter() - t_req_start, 3)
+            if overlay is not None:
+                overlay.elapsed_sec = total_elapsed
             new_view = self.publish_realtime_overlay(overlay)
+            total_elapsed = round(time.perf_counter() - t_req_start, 3)
+            if overlay is not None:
+                overlay.elapsed_sec = total_elapsed
             start, end = new_view.data_range
+            summary["elapsed_sec"] = total_elapsed
+            summary["baseline_wait_sec"] = baseline_wait_sec
             summary["data_range"] = {"start": start, "end": end}
             summary["realtime"] = new_view.status_dict
             return summary
@@ -1509,7 +1578,7 @@ class QlibDataProvider:
                 return csv_path
             base = getattr(self, "prediction_pools_dir", "") or self.provider_uri
             return Path(base) / f"__missing__{market}"
-        if market == "indices" and self.region == "cn":
+        if market == "indices":
             catalog = benchmark_catalog_path(self.symbols_path, self.region)
             if catalog.is_file():
                 return catalog
@@ -1550,10 +1619,11 @@ class QlibDataProvider:
         coverage_end = max(end or last_date for _, _, end in intervals)
         snapshot_date = min(last_date, coverage_end) if last_date and coverage_end else last_date or coverage_end
         rows: dict[str, dict] = {}
+        symbols_meta = getattr(self, "_symbols_meta", None) or {}
         for sym, start, end in intervals:
             if snapshot_date and ((start and start > snapshot_date) or (end and end < snapshot_date)):
                 continue
-            meta = self._symbols_meta.get(sym, {})
+            meta = symbols_meta.get(sym, {})
             rows[sym] = {
                 "symbol": sym,
                 "name": meta.get("name", ""),
@@ -2035,12 +2105,16 @@ def reload_qlib_region(region: str):
 
     Qlib data on disk may be updated daily; this endpoint drops the cached
     provider and rebuilds it so subsequent queries see the latest data.
+    When disk calendar & CYQ checkpoint mtimes have not changed, the already
+    warmed read-only disk baseline is carried over to avoid a ~20s disk rescan.
     """
     with _qlib_lock:
+        prev_prov = _qlib_registry.get(region)
+        inherited_bl = getattr(prev_prov, "_disk_baseline_cache", None) if prev_prov is not None else None
         _qlib_registry.pop(region, None)
         prev_err = _qlib_failed_regions.pop(region, None)
         try:
-            _qlib_registry[region] = QlibDataProvider(region)
+            _qlib_registry[region] = QlibDataProvider(region, inherited_baseline=inherited_bl)
         except Exception as e:
             _qlib_failed_regions[region] = str(e)
             import traceback as tb
@@ -2081,7 +2155,8 @@ def refresh_qlib_realtime(region: str):
         app.logger.info(
             f"Region {region} realtime refreshed: status={summary.get('status')} "
             f"trade_date={summary.get('trade_date') or summary.get('tdx_trade_date')} "
-            f"stocks={summary.get('stocks_count', 0)} indices={summary.get('indices_count', 0)}"
+            f"stocks={summary.get('stocks_count', 0)} indices={summary.get('indices_count', 0)} "
+            f"elapsed={summary.get('elapsed_sec')}s (baseline_wait={summary.get('baseline_wait_sec', 0)}s)"
         )
         return jsonify(summary), 200
     except ValueError as e:
@@ -2200,13 +2275,23 @@ def get_ohlcv(region: str):
         if added_helpers:
             df = df.drop(columns=added_helpers)
         df = df.reset_index()
-        # Rename expression columns to display keys (ohlcv + tech + pit).
+        # Rename expression columns to display keys (ohlcv + tech + pit + chips),
+        # preserving duplicate aliases that share one Qlib expression (e.g. HK
+        # mapping both dv_ttm and dv_ratio to $dv_ttm).
         rename_map = {}
+        extra_aliases: list[tuple[str, str]] = []
         for key, expr in {**provider.ohlcv_fields, **provider.tech_fields, **provider.pit_factors, **chip_fields}.items():
-            if expr in df.columns:
+            if expr not in df.columns:
+                continue
+            if expr not in rename_map:
                 rename_map[expr] = key
+            elif key != rename_map[expr]:
+                extra_aliases.append((key, rename_map[expr]))
         if rename_map:
             df = df.rename(columns=rename_map)
+        for alias_key, src_key in extra_aliases:
+            if src_key in df.columns and alias_key not in df.columns:
+                df[alias_key] = df[src_key]
         # Drop suspended days for equities (close NaN or volume == 0); exempt benchmark indices
         # so index K-lines & chips never vanish when an index has no reported volume.
         if "close" in df.columns:
@@ -2285,7 +2370,7 @@ def get_markets():
     region = request.args.get("region")
     if not region:
         return jsonify({"error": "region query param required"}), 400
-    if region == "cn" and request.args.get("include_indices") == "1":
+    if request.args.get("include_indices") == "1":
         markets, labels = get_explorer_markets(region)
         return jsonify({"region": region, "markets": markets, "labels": labels}), 200
     return jsonify({"region": region, "markets": get_cached_markets(region)}), 200

@@ -4,7 +4,7 @@ const defaultLabels = {
   all: "全部股票", indices: "指数", csi300: "沪深300", csi500: "中证500", csi1000: "中证1000",
   csi2000: "中证2000", sse50: "上证50", csi_dividend: "中证红利", csi_soe: "中证央企",
   csi_soe_dividend: "央企红利", csi800_consumer: "中证800消费", csi800_healthcare: "中证800医药",
-  main_board: "主板", bj_board: "北交所", chinext: "创业板", chinext_board: "创业板",
+  main_board: "主板", gem_board: "创业板", bj_board: "北交所", chinext: "创业板", chinext_board: "创业板",
   star_board: "科创板", custom_6in1: "自定义 6 合 1",
 };
 

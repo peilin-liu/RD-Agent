@@ -79,7 +79,18 @@ from rdagent.log.server.realtime.overlay import (
     RealtimePublishedView,
     build_published_view,
 )
+from rdagent.log.server.realtime.hk_service import build_hk_realtime_overlay
 from rdagent.log.server.realtime.service import build_cn_realtime_overlay
+
+
+def build_realtime_overlay(**kwargs):
+    """Unified multi-market entry point dispatching CN (7709) and HK (7727) realtime overlays."""
+    reg = str(kwargs.get("region", "")).strip().lower()
+    if reg == "cn":
+        return build_cn_realtime_overlay(**kwargs)
+    if reg == "hk":
+        return build_hk_realtime_overlay(**kwargs)
+    raise ValueError(f"通达信实时行情与自算筹码当前仅支持 CN/HK 市场 (当前: {kwargs.get('region')})")
 from rdagent.log.server.realtime.tdx_provider import (
     DEFAULT_TDX_SERVERS_CACHE_PATH,
     GLOBAL_TDX_ROTATOR,
@@ -127,6 +138,8 @@ __all__ = [
     "advance_scale_one_day",
     "advance_stock_multiscale_one_day",
     "build_cn_realtime_overlay",
+    "build_hk_realtime_overlay",
+    "build_realtime_overlay",
     "build_equity_qlib_row",
     "build_index_qlib_row",
     "build_published_view",

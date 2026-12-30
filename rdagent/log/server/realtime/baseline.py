@@ -21,11 +21,14 @@ from rdagent.log.server.realtime.models import (
     RealtimeDataIntegrityError,
     StockCheckpoint,
     SymbolDiskBaseline,
+    cyq_scales_for_region,
     expected_cyq_config_hash,
 )
 from tools.data.cyq.engine import load_checkpoint_fast
 
 logger = logging.getLogger(__name__)
+# Keep moderate concurrency (4-6 threads) to avoid random seek & GIL thrashing across 60k+ small .bin/.npz files
+_DISK_IO_WORKERS = 6
 
 
 def load_stock_checkpoint_readonly(path: Path) -> StockCheckpoint | None:
@@ -78,7 +81,8 @@ def validate_stock_checkpoint(
     if not isinstance(ckpt.scales, dict):
         return False, "invalid_scales_container"
 
-    for spec in CYQ_SCALES:
+    region_scales = cyq_scales_for_region(expected_region or ckpt.region or "cn")
+    for spec in region_scales:
         st = ckpt.scales.get(spec.name)
         if st is None:
             return False, f"missing_scale({spec.name})"
@@ -278,7 +282,7 @@ def ensure_baseline_rolling_tails(
             )
 
         if len(targets) > 64:
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=_DISK_IO_WORKERS) as pool:
                 results = list(pool.map(_read_col, targets))
         else:
             results = [_read_col(b) for b in targets]
@@ -329,7 +333,7 @@ def load_disk_baseline_snapshot(
     data_root = mkt_dir.parents[2] if len(mkt_dir.parents) >= 3 else mkt_dir
     ckpt_dir = data_root / "state" / "cyq_daily" / region.lower()
     ckpt_dir_mtime_ns = ckpt_dir.stat().st_mtime_ns if ckpt_dir.is_dir() else 0
-    cfg_hash = expected_cyq_config_hash(region) if region.strip().lower() == "cn" else ""
+    cfg_hash = expected_cyq_config_hash(region) if region.strip().lower() in ("cn", "hk") else ""
     rolling_needs = extract_rolling_requirements(configured_expressions)
 
     def _load_one(sym: str) -> tuple[str, SymbolDiskBaseline | None]:
@@ -437,7 +441,7 @@ def load_disk_baseline_snapshot(
 
         tails: dict[str, np.ndarray] = {}
         loaded_lens: dict[str, int] = {}
-        for col in set(rolling_needs.keys()) | {"pe_ttm", "pb", "ps_ttm", "dv_ttm", "dv_ratio", "total_mv", "circ_mv"}:
+        for col in set(rolling_needs.keys()) | {"pe_ttm", "pb", "ps_ttm", "ps", "dv_ttm", "dv_ratio", "total_mv", "circ_mv"}:
             need_n = max(rolling_needs.get(col, 0), 5)
             eff_n = min(cal_len, need_n) if cal_len > 0 else need_n
             arr = read_bin_tail(fdir / f"{col}.day.bin", cal_len, eff_n)
@@ -472,11 +476,12 @@ def load_disk_baseline_snapshot(
             last_traded_date=last_traded_date,
             loaded_tail_lens=loaded_lens,
             ckpt_path=ckpt_file,
+            last_ps=_at_traded_or_last_slot(tails.get("ps"), cal_len, last_cal_pos),
         )
 
     baselines: dict[str, SymbolDiskBaseline] = {}
     missing_symbols: list[str] = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=_DISK_IO_WORKERS) as pool:
         for su, bl in pool.map(_load_one, all_symbols):
             if bl is not None:
                 baselines[su] = bl

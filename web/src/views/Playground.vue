@@ -48,7 +48,7 @@
           />
         </el-tooltip>
         <el-tooltip
-          :content="currentRegion === 'cn' ? '从通达信多主站轮换拉取当日实时行情与多尺度筹码（仅驻留内存、不落盘）' : '实时行情当前仅支持 CN 市场'"
+          :content="REALTIME_REGIONS.has(currentRegion) ? '从通达信拉取当日实时行情与多尺度筹码（仅驻留内存、不落盘）' : '实时行情当前仅支持 CN / HK 市场'"
           placement="bottom"
         >
           <el-button
@@ -58,14 +58,14 @@
             class="realtime-btn"
             :icon="DataLine"
             :loading="qlibRealtimeLoading"
-            :disabled="currentRegion !== 'cn'"
+            :disabled="!REALTIME_REGIONS.has(currentRegion)"
             @click="onFetchRealtimeQlib"
           >
             获取实时行情
           </el-button>
         </el-tooltip>
         <el-tag
-          v-if="realtimeMeta?.active && currentRegion === 'cn'"
+          v-if="realtimeMeta?.active && REALTIME_REGIONS.has(currentRegion)"
           size="small"
           type="success"
           effect="light"
@@ -953,6 +953,7 @@ function onRegionChange(val) {
   refreshDataDescriptions();
 }
 
+const REALTIME_REGIONS = new Set(["cn", "hk"]);
 const qlibReloading = ref(false);
 const qlibRealtimeLoading = ref(false);
 const realtimeMeta = ref(null);
@@ -984,7 +985,7 @@ async function onReloadQlib() {
 }
 
 async function onFetchRealtimeQlib() {
-  if (!currentRegion.value || currentRegion.value !== "cn") return;
+  if (!currentRegion.value || !REALTIME_REGIONS.has(currentRegion.value)) return;
   if (qlibRealtimeLoading.value) return;
   qlibRealtimeLoading.value = true;
   try {

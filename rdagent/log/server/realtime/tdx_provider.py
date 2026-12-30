@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, time as dt_time
+import gzip
 import json
 import logging
 import math
@@ -16,7 +20,11 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from rdagent.log.server.realtime.calendar import SHANGHAI_TZ, detect_tdx_trade_date
+from rdagent.log.server.realtime.calendar import (
+    SHANGHAI_TZ,
+    detect_tdx_trade_date,
+    elapsed_trading_minutes,
+)
 from rdagent.log.server.realtime.models import (
     DiskBaselineSnapshot,
     RealtimeDataError,
@@ -193,17 +201,21 @@ def parse_tdx_connect_cfg(path: Path) -> list[str]:
 
 
 class TDXServerRotator:
-    """Rotates across domestic Tongdaxin 7709 servers loaded from persisted probe cache or built-in defaults."""
+    """Rotates across domestic Tongdaxin 7709 servers with warm persistent client & intraday caches."""
 
     def __init__(
         self,
         health_ttl: float = 1800.0,
-        window_size: int = 15,
+        window_size: int = 20,
         cache_path: Path | None = None,
+        max_pooled_clients: int = 24,
+        client_idle_ttl: float = 1800.0,
     ) -> None:
         self.health_ttl = health_ttl
         self.window_size = window_size
         self.cache_path = cache_path or DEFAULT_TDX_SERVERS_CACHE_PATH
+        self.max_pooled_clients = max(4, int(max_pooled_clients))
+        self.client_idle_ttl = float(client_idle_ttl)
         self._lock = threading.Lock()
         self._healthy_hosts: list[str] = []
         self._server_records: list[dict[str, Any]] = []
@@ -216,9 +228,127 @@ class TDXServerRotator:
         self._cooldown_until: dict[str, float] = {}
         self._live_codes_cache: set[str] = set()
         self._vol_ratio_base_cache: dict[str, float] = {}
+        self._security_rows_cache: tuple[Any, ...] = ()
         self._live_codes_at: float = 0.0
         self._daily_shares_date: str = ""
         self._daily_shares_cache: dict[str, TDXShareCapitalRecord] = {}
+        self._intraday_1m_date: str = ""
+        self._intraday_1m_cache: dict[str, list[tuple[Any, float, float]]] = {}
+        self._intraday_1m_fetched_el: dict[str, float] = {}
+        self._client_pool_lock = threading.Lock()
+        self._client_pool: OrderedDict[str, tuple[Any, int, float]] = OrderedDict()
+
+    def seed_client_decimals(self, client: Any, rows: Iterable[Any] | None = None) -> bool:
+        """Pre-seed ``TdxClient`` ``0x044d`` decimal cache in memory to avoid 14x redundant code-table downloads."""
+        src_rows = tuple(rows) if rows is not None else None
+        if src_rows is None:
+            now = time.monotonic()
+            with self._lock:
+                if self._security_rows_cache and (now - self._live_codes_at) < self.health_ttl:
+                    src_rows = self._security_rows_cache
+        if not src_rows:
+            return False
+        try:
+            dec_markets = getattr(client, "_decimal_markets", None)
+            if isinstance(dec_markets, set) and {"sh", "sz", "bj"}.issubset(dec_markets):
+                return True
+            cache_fn = getattr(client, "_cache_security_rows", None)
+            if callable(cache_fn) and isinstance(dec_markets, set):
+                cache_fn(list(src_rows))
+                dec_markets.update({"sh", "sz", "bj"})
+                return True
+        except Exception:
+            pass
+        return False
+
+    def acquire_host_client(
+        self,
+        host_addr: str,
+        *,
+        connections_per_server: int = 3,
+        timeout: float = 2.0,
+        force_new: bool = False,
+    ) -> tuple[Any, bool]:
+        """Acquire a warm persistent ``TdxClient`` for ``host_addr`` (creating & connecting one on cache miss)."""
+        from eltdx import TdxClient
+
+        req_conns = max(1, int(connections_per_server))
+        now = time.monotonic()
+        stale_to_close: list[Any] = []
+
+        with self._client_pool_lock:
+            for h_key in list(self._client_pool.keys()):
+                cli_old, _, last_ts = self._client_pool[h_key]
+                if (now - last_ts) >= self.client_idle_ttl:
+                    self._client_pool.pop(h_key, None)
+                    stale_to_close.append(cli_old)
+
+            if not force_new and host_addr in self._client_pool:
+                cli_cached, cur_conns, _ = self._client_pool[host_addr]
+                if cur_conns >= req_conns:
+                    self._client_pool.move_to_end(host_addr)
+                    self._client_pool[host_addr] = (cli_cached, cur_conns, now)
+                    for c_old in stale_to_close:
+                        _safe_close_client(c_old)
+                    self.seed_client_decimals(cli_cached)
+                    return cli_cached, True
+                self._client_pool.pop(host_addr, None)
+                stale_to_close.append(cli_cached)
+            elif force_new and host_addr in self._client_pool:
+                cli_evicted, _, _ = self._client_pool.pop(host_addr)
+                stale_to_close.append(cli_evicted)
+
+        for c_old in stale_to_close:
+            _safe_close_client(c_old)
+
+        new_cli = TdxClient.from_hosts(
+            [host_addr],
+            server_count=1,
+            connections_per_server=req_conns,
+            connect_concurrency=req_conns,
+            connect_concurrency_per_host=req_conns,
+            probe_hosts=False,
+            heartbeat_interval=25.0,
+            timeout=timeout,
+        )
+        try:
+            new_cli.connect()
+            self.seed_client_decimals(new_cli)
+        except BaseException:
+            _safe_close_client(new_cli)
+            raise
+
+        evicted_lru: list[Any] = []
+        with self._client_pool_lock:
+            existing = self._client_pool.pop(host_addr, None)
+            if existing is not None:
+                evicted_lru.append(existing[0])
+            self._client_pool[host_addr] = (new_cli, req_conns, time.monotonic())
+            while len(self._client_pool) > self.max_pooled_clients:
+                _, (lru_cli, _, _) = self._client_pool.popitem(last=False)
+                evicted_lru.append(lru_cli)
+
+        for c_lru in evicted_lru:
+            _safe_close_client(c_lru)
+        return new_cli, False
+
+    def evict_host_client(self, host_addr: str) -> None:
+        """Remove and close a cached ``TdxClient`` for ``host_addr`` if present."""
+        victim = None
+        with self._client_pool_lock:
+            entry = self._client_pool.pop(host_addr, None)
+            if entry is not None:
+                victim = entry[0]
+        if victim is not None:
+            _safe_close_client(victim)
+
+    def close_all_clients(self) -> None:
+        """Close all persistent ``TdxClient`` instances held in this rotator's pool."""
+        with self._client_pool_lock:
+            victims = [entry[0] for entry in self._client_pool.values()]
+            self._client_pool.clear()
+        for cli in victims:
+            _safe_close_client(cli)
 
     def filter_live_codes_with_vol_base(
         self,
@@ -231,9 +361,10 @@ class TDXServerRotator:
             has_cache = bool(self._live_codes_cache) and (now - self._live_codes_at) < self.health_ttl
             cached_codes = set(self._live_codes_cache) if has_cache else None
             cached_vbase = dict(self._vol_ratio_base_cache) if has_cache else {}
+            cached_rows = self._security_rows_cache if has_cache else ()
 
         if cached_codes is None:
-            rows = client.codes.all_markets()
+            rows = tuple(client.codes.all_markets() or ())
             live: set[str] = set()
             vbase: dict[str, float] = {}
             for r in rows:
@@ -249,9 +380,14 @@ class TDXServerRotator:
                 with self._lock:
                     self._live_codes_cache = live
                     self._vol_ratio_base_cache = vbase
+                    self._security_rows_cache = rows
                     self._live_codes_at = time.monotonic()
                 cached_codes = live
                 cached_vbase = vbase
+                cached_rows = rows
+
+        if cached_rows:
+            self.seed_client_decimals(client, cached_rows)
 
         if not cached_codes:
             return candidate_codes, cached_vbase
@@ -283,9 +419,64 @@ class TDXServerRotator:
             else:
                 self._daily_shares_cache.update(valid_only)
 
+    def get_cached_intraday_1m(
+        self,
+        trade_date: str,
+        symbols: Iterable[str],
+    ) -> tuple[dict[str, list[tuple[Any, float, float]]], dict[str, float]]:
+        """Return cached same-day 1-minute bars and their last fetched ``session_el_mins`` for ``trade_date``."""
+        with self._lock:
+            if self._intraday_1m_date != trade_date or not self._intraday_1m_cache:
+                return {}, {}
+            out: dict[str, list[tuple[Any, float, float]]] = {}
+            fetched_el: dict[str, float] = {}
+            for sym in symbols:
+                su = sym.upper()
+                pts = self._intraday_1m_cache.get(su)
+                if pts:
+                    out[su] = list(pts)
+                    fetched_el[su] = self._intraday_1m_fetched_el.get(su, 0.0)
+            return out, fetched_el
+
+    def merge_cached_intraday_1m(
+        self,
+        trade_date: str,
+        updates: dict[str, list[tuple[Any, float, float]]],
+        *,
+        session_el_mins: float = 0.0,
+    ) -> dict[str, list[tuple[Any, float, float]]]:
+        """Merge incremental same-day 1-minute bars by exact timestamp so finalized minutes overwrite partial bars."""
+        if not trade_date or not updates:
+            return {}
+        merged_snapshot: dict[str, list[tuple[Any, float, float]]] = {}
+        with self._lock:
+            if self._intraday_1m_date != trade_date:
+                self._intraday_1m_date = trade_date
+                self._intraday_1m_cache = {}
+                self._intraday_1m_fetched_el = {}
+            for sym, new_pts in updates.items():
+                if not new_pts:
+                    continue
+                su = sym.upper()
+                prev_pts = self._intraday_1m_cache.get(su)
+                if not prev_pts:
+                    combined = sorted(new_pts, key=lambda p: p[0])
+                else:
+                    by_time = {pt[0]: pt for pt in prev_pts}
+                    for pt in new_pts:
+                        by_time[pt[0]] = pt
+                    combined = [by_time[k] for k in sorted(by_time.keys())]
+                self._intraday_1m_cache[su] = combined
+                if session_el_mins > 0.0:
+                    self._intraday_1m_fetched_el[su] = max(
+                        self._intraday_1m_fetched_el.get(su, 0.0), float(session_el_mins)
+                    )
+                merged_snapshot[su] = list(combined)
+        return merged_snapshot
+
     def candidate_catalog(self, extra_hosts: list[str] | None = None) -> list[dict[str, str]]:
         """Return deduplicated domestic candidate server metadata ``[{host, name, source}]``."""
-        from eltdx.hosts import DEFAULT_HOSTS
+        from eltdx.hosts import DEFAULT_HOSTS, load_money_flow_hosts
 
         broker_name_by_host = {
             f"{ip}:{port}": name
@@ -318,6 +509,15 @@ class TDXServerRotator:
                     "host": hs,
                     "name": broker_name_by_host.get(hs, f"通达信云行情主站 #{idx:02d}"),
                     "source": "eltdx默认池",
+                })
+
+        for idx, hs in enumerate(load_money_flow_hosts() or (), start=1):
+            if hs not in seen:
+                seen.add(hs)
+                catalog.append({
+                    "host": hs,
+                    "name": broker_name_by_host.get(hs, f"通达信高速行情主站 #{idx:02d}"),
+                    "source": "eltdx扩展池",
                 })
 
         for name, ip, port in _BUILTIN_DOMESTIC_BROKER_HOSTS:
@@ -446,6 +646,7 @@ class TDXServerRotator:
 
         live: set[str] = set()
         vbase: dict[str, float] = {}
+        probed_rows: tuple[Any, ...] = ()
         try:
             with TdxClient(
                 host=records[0]["host"],
@@ -453,8 +654,8 @@ class TDXServerRotator:
                 heartbeat_interval=None,
                 timeout=4.0,
             ) as cli:
-                rows = cli.codes.all_markets()
-                for r in rows:
+                probed_rows = tuple(cli.codes.all_markets() or ())
+                for r in probed_rows:
                     fc = getattr(r, "full_code", None)
                     if fc:
                         fc_l = str(fc).lower()
@@ -478,6 +679,7 @@ class TDXServerRotator:
         tmp_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp_p.replace(self.cache_path)
 
+        self.close_all_clients()
         with self._lock:
             self._healthy_hosts = [r["host"] for r in records]
             self._server_records = records
@@ -491,6 +693,7 @@ class TDXServerRotator:
             if live:
                 self._live_codes_cache = live
                 self._vol_ratio_base_cache = vbase
+                self._security_rows_cache = probed_rows
                 self._live_codes_at = time.monotonic()
 
         status = self.get_status()
@@ -544,9 +747,21 @@ class TDXServerRotator:
         with self._lock:
             for h in hosts:
                 self._cooldown_until[h] = until
+        for h in hosts:
+            self.evict_host_client(h)
+
+
+def _safe_close_client(client: Any) -> None:
+    try:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+    except Exception:
+        pass
 
 
 GLOBAL_TDX_ROTATOR = TDXServerRotator()
+atexit.register(GLOBAL_TDX_ROTATOR.close_all_clients)
 
 
 def _to_wan_shares(raw_shares: float | None) -> float:
@@ -586,6 +801,18 @@ def _fetch_daily_shares_on_client(
     """Fetch authoritative daily share capital, ``PE_TTM``, common-equity ``BPS`` (``PB``), and 5d volume base from TDX."""
     if not equity_tdx_codes:
         return {}
+    # Preload zhb.zip with maximum 60KB chunk size on real TdxClient instances (halves sequential file-chunk RTTs)
+    try:
+        from eltdx.client import TdxClient as _RealTdxClient
+
+        if isinstance(client, _RealTdxClient):
+            shortline_svc = getattr(client.helpers, "_shortline", None)
+            stats_cache = getattr(shortline_svc, "_stats_cache", None)
+            if isinstance(stats_cache, dict) and "zhb.zip" not in stats_cache:
+                stats_cache["zhb.zip"] = client.resources.read_stats("zhb.zip", chunk_size=60000)
+    except Exception:
+        pass
+
     table = client.helpers.daily_share_capital(equity_tdx_codes)
     bps_by_fc, stats_res = _extract_cached_tdx_valuations(client)
     vbase_map = vol_base_by_fc or {}
@@ -656,9 +883,7 @@ def fetch_tdx_snapshots_with_failover(
     index_symbols: set[str] | None = None,
     extra_tdx_hosts: list[str] | None = None,
 ) -> TDXBatchFetchResult:
-    """Fetch full-universe snapshots + live TDX share capital/valuation across rotated domestic TDX servers."""
-    from eltdx import TdxClient
-
+    """Fetch full-universe snapshots + live TDX share capital/valuation concurrently across warm rotated TDX servers."""
     recoverable = tdx_recoverable_errors()
     tdx_codes = sorted(tdx_to_sym.keys())
     idx_set = {s.upper() for s in (index_symbols or set())}
@@ -673,33 +898,36 @@ def fetch_tdx_snapshots_with_failover(
         snaps_by_sym: dict[str, Any] = {}
         try:
             anchor_host = ""
+            anchor_client = None
             trade_date = ""
             quote_clock = ""
             active_tdx_codes: list[str] = []
             equity_tdx_codes: list[str] = []
             active_equity_syms: frozenset[str] = frozenset()
+            vol_base_by_fc: dict[str, float] = {}
             shares_by_sym: dict[str, TDXShareCapitalRecord] = {}
+            missing_share_codes: list[str] = []
             anchor_err: BaseException | None = None
 
             for cand_anchor in selected_hosts[: min(4, len(selected_hosts))]:
-                try:
-                    with TdxClient.from_hosts(
-                        [cand_anchor],
-                        server_count=1,
-                        connections_per_server=2,
-                        probe_hosts=True,
-                        probe_timeout=0.8,
-                        heartbeat_interval=None,
-                        timeout=2.2,
-                    ) as anchor_client:
+                for retry_fresh in (False, True):
+                    try:
+                        cli, was_reused = rotator.acquire_host_client(
+                            cand_anchor,
+                            connections_per_server=3,
+                            timeout=2.5,
+                            force_new=retry_fresh,
+                        )
+                        # Warm 0x044d security table ONCE first so probe_snaps & all worker clients reuse _decimal_cache
+                        active_tdx_codes, vol_base_by_fc = rotator.filter_live_codes_with_vol_base(cli, tdx_codes)
                         probe_keys = [c for c in ("sz000001", "sh600519", "sh600109", "sh000300") if c in tdx_to_sym]
                         probe_snaps = {
                             tdx_to_sym[s.full_code]: s
-                            for s in anchor_client.quotes.get_snapshots(probe_keys or ["sz000001"], on_missing="skip")
+                            for s in cli.quotes.get_snapshots(probe_keys or ["sz000001"], on_missing="skip")
                             if s.full_code in tdx_to_sym
                         }
                         trade_date, quote_clock = detect_tdx_trade_date(
-                            anchor_client, baseline.disk_last_date, probe_snaps, baseline.baselines
+                            cli, baseline.disk_last_date, probe_snaps, baseline.baselines
                         )
                         if trade_date <= baseline.disk_last_date:
                             return TDXBatchFetchResult(
@@ -713,9 +941,6 @@ def fetch_tdx_snapshots_with_failover(
                                 active_equity_syms=frozenset(),
                             )
 
-                        active_tdx_codes, vol_base_by_fc = rotator.filter_live_codes_with_vol_base(
-                            anchor_client, tdx_codes
-                        )
                         equity_tdx_codes = [
                             c
                             for c in active_tdx_codes
@@ -726,70 +951,115 @@ def fetch_tdx_snapshots_with_failover(
                             )
                         ]
                         active_equity_syms = frozenset(tdx_to_sym[c] for c in equity_tdx_codes if c in tdx_to_sym)
-
                         shares_by_sym = rotator.get_cached_daily_shares(trade_date)
                         missing_share_codes = [c for c in equity_tdx_codes if tdx_to_sym.get(c) not in shares_by_sym]
-                        if missing_share_codes:
-                            fetched_shares = _fetch_daily_shares_on_client(
-                                anchor_client,
-                                missing_share_codes,
-                                tdx_to_sym,
-                                vol_base_by_fc=vol_base_by_fc,
-                            )
-                            if not fetched_shares:
-                                raise RealtimeDataIntegrityError(
-                                    f"通达信未返回当日 ({trade_date}) 实时股本数据，拒绝使用历史股本推算除权。"
-                                )
-                            rotator.put_cached_daily_shares(trade_date, fetched_shares)
-                            shares_by_sym.update(fetched_shares)
                         anchor_host = cand_anchor
+                        anchor_client = cli
                         anchor_err = None
                         break
-                except RealtimeDataError:
-                    raise
-                except recoverable as a_exc:
-                    try:
-                        from eltdx.exceptions import ShortlineIndicatorsNotReadyError, TdxStatsDateError
+                    except RealtimeDataError:
+                        raise
+                    except recoverable as a_exc:
+                        if not retry_fresh and was_reused:
+                            rotator.evict_host_client(cand_anchor)
+                            continue
+                        anchor_err = a_exc
+                        logger.debug("TDX anchor host %s failed, trying next in slice: %s", cand_anchor, a_exc)
+                        rotator.mark_cooldown([cand_anchor], seconds=600.0)
+                        break
+                if anchor_host:
+                    break
 
-                        if isinstance(a_exc, (ShortlineIndicatorsNotReadyError, TdxStatsDateError)):
-                            raise RealtimeDataIntegrityError(
-                                f"通达信当日实时股本与统计资源尚未就绪 ({a_exc})，拒绝自行推算，请稍后重试。"
-                            ) from a_exc
-                    except ImportError:
-                        pass
-                    anchor_err = a_exc
-                    logger.debug("TDX anchor host %s failed, trying next in slice: %s", cand_anchor, a_exc)
-                    rotator.mark_cooldown([cand_anchor], seconds=600.0)
-
-            if not anchor_host:
+            if not anchor_host or anchor_client is None:
                 raise RuntimeError(f"通达信分片锚点主站均连接失败: {anchor_err}") from anchor_err
 
-            # 2. Distribute 80-code snapshot chunks across all rotated hosts in the slice using one lightweight
-            #    single-socket TdxClient per host (timeout=1.8s) with per-host fault isolation.
-            snapshot_hosts = [h for h in selected_hosts if h != anchor_host] or [anchor_host]
+            # 2. Run daily share-capital fetch on anchor_client IN PARALLEL WITH multi-host snapshot fan-out.
+            #    When daily shares are already cached for today, anchor_host joins snapshot_hosts directly!
+            if missing_share_codes:
+                snapshot_hosts = [h for h in selected_hosts if h != anchor_host] or [anchor_host]
+            else:
+                snapshot_hosts = list(selected_hosts)
+
             chunks = [active_tdx_codes[i : i + 80] for i in range(0, len(active_tdx_codes), 80)]
             n_workers = min(len(snapshot_hosts), max(1, len(chunks)))
-            host_buckets: list[tuple[str, list[list[str]]]] = [
-                (snapshot_hosts[w], chunks[w::n_workers]) for w in range(n_workers)
+            host_buckets: list[tuple[str, list[str]]] = [
+                (snapshot_hosts[w], [code for ch in chunks[w::n_workers] for code in ch])
+                for w in range(n_workers)
             ]
 
-            def _fetch_host_bucket(item: tuple[str, list[list[str]]]) -> tuple[str, list[Any], bool]:
-                host_addr, host_chunks = item
-                out_snaps: list[Any] = []
-                if not host_chunks:
-                    return host_addr, out_snaps, True
-                try:
-                    with TdxClient(host=host_addr, timeout=1.8, probe_hosts=False, heartbeat_interval=None) as h_cli:
-                        for ch in host_chunks:
-                            out_snaps.extend(h_cli.quotes.get_snapshots(ch, on_missing="skip"))
-                    return host_addr, out_snaps, True
-                except recoverable as h_err:
-                    logger.debug("TDX snapshot worker host %s timed out/closed, cooling down: %s", host_addr, h_err)
-                    rotator.mark_cooldown([host_addr], seconds=600.0)
-                    return host_addr, out_snaps, False
+            def _fetch_host_bucket(item: tuple[str, list[str]]) -> tuple[str, list[Any], bool]:
+                host_addr, host_codes = item
+                if not host_codes:
+                    return host_addr, [], True
+                for retry_fresh in (False, True):
+                    was_reused = False
+                    try:
+                        h_cli, was_reused = rotator.acquire_host_client(
+                            host_addr,
+                            connections_per_server=3,
+                            timeout=1.8,
+                            force_new=retry_fresh,
+                        )
+                        out_snaps = list(h_cli.quotes.get_snapshots(host_codes, on_missing="skip"))
+                        return host_addr, out_snaps, True
+                    except recoverable as h_err:
+                        if not retry_fresh and was_reused:
+                            rotator.evict_host_client(host_addr)
+                            continue
+                        logger.debug("TDX snapshot worker host %s timed out/closed, cooling down: %s", host_addr, h_err)
+                        rotator.mark_cooldown([host_addr], seconds=600.0)
+                        return host_addr, [], False
+                return host_addr, [], False
 
-            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            def _fetch_missing_shares() -> dict[str, TDXShareCapitalRecord]:
+                for retry_fresh in (False, True):
+                    try:
+                        sh_cli = (
+                            anchor_client
+                            if not retry_fresh
+                            else rotator.acquire_host_client(
+                                anchor_host,
+                                connections_per_server=3,
+                                timeout=2.5,
+                                force_new=True,
+                            )[0]
+                        )
+                        return _fetch_daily_shares_on_client(
+                            sh_cli,
+                            missing_share_codes,
+                            tdx_to_sym,
+                            vol_base_by_fc=vol_base_by_fc,
+                        )
+                    except RealtimeDataError:
+                        raise
+                    except recoverable as s_exc:
+                        try:
+                            from eltdx.exceptions import ShortlineIndicatorsNotReadyError, TdxStatsDateError
+
+                            if isinstance(s_exc, (ShortlineIndicatorsNotReadyError, TdxStatsDateError)):
+                                raise RealtimeDataIntegrityError(
+                                    f"通达信当日实时股本与统计资源尚未就绪 ({s_exc})，拒绝自行推算，请稍后重试。"
+                                ) from s_exc
+                        except ImportError:
+                            pass
+                        if not retry_fresh:
+                            rotator.evict_host_client(anchor_host)
+                            continue
+                        rotator.mark_cooldown([anchor_host], seconds=600.0)
+                        raise
+                return {}
+
+            with ThreadPoolExecutor(max_workers=n_workers + (1 if missing_share_codes else 0)) as ex:
+                share_future = ex.submit(_fetch_missing_shares) if missing_share_codes else None
                 bucket_results = list(ex.map(_fetch_host_bucket, host_buckets))
+                if share_future is not None:
+                    fetched_shares = share_future.result()
+                    if not fetched_shares:
+                        raise RealtimeDataIntegrityError(
+                            f"通达信未返回当日 ({trade_date}) 实时股本数据，拒绝使用历史股本推算除权。"
+                        )
+                    rotator.put_cached_daily_shares(trade_date, fetched_shares)
+                    shares_by_sym.update(fetched_shares)
 
             alive_hosts: list[str] = []
             for host_addr, batch, ok in bucket_results:
@@ -804,11 +1074,14 @@ def fetch_tdx_snapshots_with_failover(
             #    then strictly enforce 100% active equity snapshot coverage (never treating omissions as suspensions!).
             missing_all_codes = [c for c in active_tdx_codes if tdx_to_sym.get(c) not in snaps_by_sym]
             if missing_all_codes:
-                rescue_hosts = alive_hosts[: min(4, len(alive_hosts))] or [anchor_host]
-                rescue_chunks = [missing_all_codes[i : i + 80] for i in range(0, len(missing_all_codes), 80)]
-                r_workers = min(len(rescue_hosts), max(1, len(rescue_chunks)))
-                rescue_buckets = [(rescue_hosts[w], rescue_chunks[w::r_workers]) for w in range(r_workers)]
-                with ThreadPoolExecutor(max_workers=r_workers) as ex:
+                rescue_hosts = alive_hosts[: min(6, len(alive_hosts))] or [anchor_host]
+                r_workers = min(len(rescue_hosts), max(1, (len(missing_all_codes) + 79) // 80))
+                rescue_buckets = [
+                    (rescue_hosts[w], missing_all_codes[w::r_workers])
+                    for w in range(r_workers)
+                    if missing_all_codes[w::r_workers]
+                ]
+                with ThreadPoolExecutor(max_workers=len(rescue_buckets)) as ex:
                     for _, r_batch, _ in ex.map(_fetch_host_bucket, rescue_buckets):
                         for s in r_batch:
                             sym_u = tdx_to_sym.get(s.full_code)
@@ -825,11 +1098,12 @@ def fetch_tdx_snapshots_with_failover(
                     "拒绝将行情漏报当作停牌处理，请重试。"
                 )
 
+            used_hosts = list(dict.fromkeys(([anchor_host] if anchor_host else []) + alive_hosts))
             return TDXBatchFetchResult(
                 trade_date=trade_date,
                 quote_clock=quote_clock,
                 snaps_by_sym=snaps_by_sym,
-                selected_hosts=alive_hosts or [anchor_host],
+                selected_hosts=used_hosts or [anchor_host],
                 healthy_total=healthy_total,
                 up_to_date=False,
                 shares_by_sym=shares_by_sym,
@@ -850,82 +1124,172 @@ def fetch_tdx_snapshots_with_failover(
     raise RuntimeError(f"通达信实时行情拉取失败: {last_err}") from last_err
 
 
+def _resolve_1m_request_count(
+    cached_pts_by_sym: dict[str, list[tuple[Any, float, float]]],
+    fetched_el_by_sym: dict[str, float],
+    target_syms: list[str],
+    session_el_mins: float,
+) -> tuple[list[str], list[str], int, int]:
+    """Split target symbols into uncached (full session count) and cached (incremental tail count)."""
+    full_count = min(240, max(16, int(math.ceil(max(1.0, session_el_mins))) + 8))
+    uncached_syms: list[str] = []
+    cached_syms: list[str] = []
+    min_fetched_el = 240.0
+
+    for su in target_syms:
+        pts = cached_pts_by_sym.get(su)
+        if not pts:
+            uncached_syms.append(su)
+            continue
+        cached_syms.append(su)
+        prev_el = fetched_el_by_sym.get(su, 0.0)
+        if prev_el <= 0.0:
+            last_bt = pts[-1][0]
+            bt_time = last_bt.time() if hasattr(last_bt, "time") else None
+            prev_el = elapsed_trading_minutes(bt_time) if isinstance(bt_time, dt_time) else 0.0
+        if prev_el < min_fetched_el:
+            min_fetched_el = prev_el
+
+    if not cached_syms:
+        return uncached_syms, [], full_count, 0
+    if not uncached_syms and min_fetched_el >= 240.0 and session_el_mins >= 240.0:
+        # Full 240-minute session already fetched after 15:00 market close
+        return [], [], full_count, 0
+
+    delta_mins = max(0.0, session_el_mins - min_fetched_el)
+    tail_count = min(full_count, max(10, int(math.ceil(delta_mins)) + 8))
+    return uncached_syms, cached_syms, full_count, tail_count
+
+
 def fetch_tdx_intraday_1m_bars(
     *,
     rotator: TDXServerRotator,
     sym_to_tdx: dict[str, str],
     trade_date: str,
     extra_tdx_hosts: list[str] | None = None,
+    preferred_hosts: list[str] | None = None,
+    session_el_mins: float = 240.0,
 ) -> dict[str, list[tuple[Any, float, float]]]:
-    """Fetch today's 1-minute intraday ``(timestamp, open, close)`` bars for constituent index synthesis."""
+    """Fetch today's 1-minute intraday ``(timestamp, open, close)`` bars using warm multi-connection clients & tail cache."""
     if not sym_to_tdx:
         return {}
-    from eltdx import TdxClient
 
     recoverable = tdx_recoverable_errors()
     tdx_to_sym = {tc.lower(): su.upper() for su, tc in sym_to_tdx.items() if tc}
-    codes = sorted(tdx_to_sym.keys())
+    sym_to_tc = {su: tc for tc, su in tdx_to_sym.items()}
+    all_target_syms = sorted(sym_to_tc.keys())
+
+    cached_by_sym, fetched_el_by_sym = rotator.get_cached_intraday_1m(trade_date, all_target_syms)
+    uncached_syms, cached_syms, full_count, tail_count = _resolve_1m_request_count(
+        cached_by_sym, fetched_el_by_sym, all_target_syms, session_el_mins
+    )
+    if not uncached_syms and not cached_syms and cached_by_sym:
+        return cached_by_sym
+
     last_err: BaseException | None = None
 
     for attempt in range(2):
-        raw_selected_hosts, _ = rotator.next_window(
-            extra_hosts=extra_tdx_hosts,
-            force_probe=(attempt > 0),
-        )
-        selected_hosts = _filter_reachable_slice_hosts(rotator, raw_selected_hosts, timeout=0.45)
+        if attempt == 0 and preferred_hosts:
+            selected_hosts = list(preferred_hosts)
+        else:
+            raw_selected_hosts, _ = rotator.next_window(
+                extra_hosts=extra_tdx_hosts,
+                force_probe=(attempt > 0),
+            )
+            selected_hosts = _filter_reachable_slice_hosts(rotator, raw_selected_hosts, timeout=0.45)
+
         try:
-            n_workers = min(8, len(selected_hosts), max(1, len(codes)))
-            host_buckets = [(selected_hosts[w], codes[w::n_workers]) for w in range(n_workers) if codes[w::n_workers]]
+            def _run_bar_wave(
+                wave_codes: list[str],
+                bar_count: int,
+                hosts_pool: list[str],
+            ) -> tuple[dict[str, list[tuple[Any, float, float]]], list[str]]:
+                if not wave_codes or bar_count <= 0:
+                    return {}, list(hosts_pool)
+                n_w = min(len(hosts_pool), max(1, len(wave_codes)))
+                buckets = [(hosts_pool[w], wave_codes[w::n_w]) for w in range(n_w) if wave_codes[w::n_w]]
 
-            def _fetch_1m_bucket(
-                item: tuple[str, list[str]],
-            ) -> tuple[str, dict[str, list[tuple[Any, float, float]]], bool]:
-                host_addr, host_codes = item
-                part: dict[str, list[tuple[Any, float, float]]] = {}
-                try:
-                    with TdxClient(host=host_addr, timeout=1.8, probe_hosts=False, heartbeat_interval=None) as h_cli:
-                        resp_map = h_cli.bars.get(host_codes, period="1m", count=240)
-                        for fc, series in resp_map.items():
-                            su = tdx_to_sym.get(str(fc).lower())
-                            if not su or series is None:
+                def _fetch_1m_bucket(
+                    item: tuple[str, list[str]],
+                ) -> tuple[str, dict[str, list[tuple[Any, float, float]]], bool]:
+                    host_addr, host_codes = item
+                    for retry_fresh in (False, True):
+                        was_reused = False
+                        part: dict[str, list[tuple[Any, float, float]]] = {}
+                        try:
+                            h_cli, was_reused = rotator.acquire_host_client(
+                                host_addr,
+                                connections_per_server=3,
+                                timeout=2.0,
+                                force_new=retry_fresh,
+                            )
+                            resp_map = h_cli.bars.get(host_codes, period="1m", count=bar_count)
+                            for fc, series in resp_map.items():
+                                su = tdx_to_sym.get(str(fc).lower())
+                                if not su or series is None:
+                                    continue
+                                pts: list[tuple[Any, float, float]] = []
+                                for b in getattr(series, "bars", ()) or ():
+                                    bt = getattr(b, "time", None)
+                                    cl = float(getattr(b, "close", 0.0) or 0.0)
+                                    if bt is not None and bt.date().isoformat() == trade_date and cl > 0.0:
+                                        op = float(getattr(b, "open", 0.0) or cl)
+                                        pts.append((bt, op if op > 0.0 else cl, cl))
+                                if pts:
+                                    part[su] = pts
+                            return host_addr, part, True
+                        except recoverable as h_err:
+                            if not retry_fresh and was_reused:
+                                rotator.evict_host_client(host_addr)
                                 continue
-                            pts: list[tuple[Any, float, float]] = []
-                            for b in getattr(series, "bars", ()) or ():
-                                bt = getattr(b, "time", None)
-                                cl = float(getattr(b, "close", 0.0) or 0.0)
-                                if bt is not None and bt.date().isoformat() == trade_date and cl > 0.0:
-                                    op = float(getattr(b, "open", 0.0) or cl)
-                                    pts.append((bt, op if op > 0.0 else cl, cl))
-                            if pts:
-                                part[su] = pts
-                    return host_addr, part, True
-                except recoverable as h_err:
-                    logger.debug("TDX 1m bar worker host %s failed, cooling down: %s", host_addr, h_err)
-                    rotator.mark_cooldown([host_addr], seconds=600.0)
-                    return host_addr, part, False
+                            logger.debug("TDX 1m bar worker host %s failed, cooling down: %s", host_addr, h_err)
+                            rotator.mark_cooldown([host_addr], seconds=600.0)
+                            return host_addr, {}, False
+                    return host_addr, {}, False
 
-            out: dict[str, list[tuple[Any, float, float]]] = {}
-            alive_1m: list[str] = []
-            with ThreadPoolExecutor(max_workers=len(host_buckets)) as ex:
-                for h_addr, sub, ok in ex.map(_fetch_1m_bucket, host_buckets):
-                    if ok:
-                        alive_1m.append(h_addr)
-                    out.update(sub)
+                wave_out: dict[str, list[tuple[Any, float, float]]] = {}
+                alive_w: list[str] = []
+                with ThreadPoolExecutor(max_workers=len(buckets)) as ex:
+                    for h_addr, sub, ok in ex.map(_fetch_1m_bucket, buckets):
+                        if ok:
+                            alive_w.append(h_addr)
+                        wave_out.update(sub)
 
-            missing_1m = [c for c in codes if tdx_to_sym[c] not in out]
-            if missing_1m and alive_1m:
-                r_hosts = alive_1m[: min(3, len(alive_1m))]
-                r_buckets = [
-                    (r_hosts[w], missing_1m[w :: len(r_hosts)])
-                    for w in range(len(r_hosts))
-                    if missing_1m[w :: len(r_hosts)]
-                ]
-                with ThreadPoolExecutor(max_workers=len(r_buckets)) as ex:
-                    for _, sub, _ in ex.map(_fetch_1m_bucket, r_buckets):
-                        out.update(sub)
+                missing_codes = [c for c in wave_codes if tdx_to_sym[c] not in wave_out]
+                if missing_codes and alive_w:
+                    r_hosts = alive_w[: min(6, len(alive_w))]
+                    r_buckets = [
+                        (r_hosts[w], missing_codes[w :: len(r_hosts)])
+                        for w in range(len(r_hosts))
+                        if missing_codes[w :: len(r_hosts)]
+                    ]
+                    with ThreadPoolExecutor(max_workers=len(r_buckets)) as ex:
+                        for _, sub, _ in ex.map(_fetch_1m_bucket, r_buckets):
+                            wave_out.update(sub)
+                return wave_out, alive_w
 
-            if out:
+            fresh_updates: dict[str, list[tuple[Any, float, float]]] = {}
+            active_pool = selected_hosts
+            if uncached_syms:
+                u_codes = [sym_to_tc[s] for s in uncached_syms]
+                u_out, alive_u = _run_bar_wave(u_codes, full_count, active_pool)
+                fresh_updates.update(u_out)
+                if alive_u:
+                    active_pool = alive_u
+            if cached_syms and tail_count > 0:
+                c_codes = [sym_to_tc[s] for s in cached_syms]
+                c_out, _ = _run_bar_wave(c_codes, tail_count, active_pool)
+                fresh_updates.update(c_out)
+
+            if fresh_updates:
+                merged = rotator.merge_cached_intraday_1m(
+                    trade_date, fresh_updates, session_el_mins=session_el_mins
+                )
+                out = dict(cached_by_sym)
+                out.update(merged)
                 return out
+            if cached_by_sym:
+                return cached_by_sym
             last_err = RuntimeError("所有分片节点均未返回当日 1 分钟分时数据")
         except RealtimeDataError:
             raise
@@ -938,19 +1302,32 @@ def fetch_tdx_intraday_1m_bars(
     ) from last_err
 
 
+def _read_csindex_json(url: str, headers: dict[str, str], timeout: float) -> Any:
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        hdrs_obj = getattr(resp, "headers", None)
+        enc = str(hdrs_obj.get("Content-Encoding", "") or "").lower() if hasattr(hdrs_obj, "get") else ""
+    if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
+
+
 def fetch_csindex_realtime_quote(
     index_code: str,
     trade_date: str,
     prev_nom_fallback: float = 0.0,
-    timeout: float = 1.5,
+    timeout: float = 3.0,
 ) -> dict[str, Any] | None:
-    """Fetch official CSI index intraday/daily OHLCV from ``www.csindex.com.cn``."""
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    """Fetch official CSI index intraday/daily OHLCV from ``www.csindex.com.cn`` (gzip-compressed)."""
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
     url_intra = f"https://www.csindex.com.cn/csindex-home/perf/index-perf-oneday?indexCode={index_code}"
     try:
-        req = urllib.request.Request(url_intra, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        payload = _read_csindex_json(url_intra, headers, timeout)
         data = payload.get("data") if isinstance(payload, dict) else None
         hdr = data.get("intraDayHeader") if isinstance(data, dict) else None
         if isinstance(hdr, dict) and str(hdr.get("tradeDate") or "") == trade_date:
@@ -987,9 +1364,7 @@ def fetch_csindex_realtime_quote(
     ymd = trade_date.replace("-", "")
     url_perf = f"https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={index_code}&startDate={ymd}&endDate={ymd}"
     try:
-        req = urllib.request.Request(url_perf, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        payload = _read_csindex_json(url_perf, headers, timeout)
         rows = payload.get("data") if isinstance(payload, dict) else None
         if isinstance(rows, list):
             for entry in rows:

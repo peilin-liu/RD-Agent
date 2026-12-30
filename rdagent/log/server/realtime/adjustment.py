@@ -399,33 +399,37 @@ def _compute_synchronous_intraday_extrema(
     sorted_times = sorted(all_time_keys_set)
     time_to_slot = {t: i for i, t in enumerate(sorted_times)}
     n_slots = len(sorted_times)
+    n_samples = len(weighted_samples)
 
-    num_open_curve = np.zeros(n_slots, dtype=np.float64)
-    num_close_curve = np.zeros(n_slots, dtype=np.float64)
+    weights = np.empty(n_samples, dtype=np.float64)
+    anchors = np.empty((n_samples, 1), dtype=np.float64)
+    op_mat = np.full((n_samples, n_slots), np.nan, dtype=np.float64)
+    cl_mat = np.full((n_samples, n_slots), np.nan, dtype=np.float64)
 
-    for sample, w_sh in weighted_samples:
-        op_arr = np.full(n_slots, np.nan, dtype=np.float64)
-        cl_arr = np.full(n_slots, np.nan, dtype=np.float64)
+    for row_i, (sample, w_sh) in enumerate(weighted_samples):
+        weights[row_i] = float(w_sh)
+        anchors[row_i, 0] = float(sample.open_nom)
         pts = parsed_by_sym.get(sample.symbol)
         if pts:
             for t_key, op_v, cl_v in pts:
                 slot = time_to_slot.get(t_key)
                 if slot is not None:
-                    op_arr[slot] = op_v
-                    cl_arr[slot] = cl_v
+                    op_mat[row_i, slot] = op_v
+                    cl_mat[row_i, slot] = cl_v
 
-        last_p = float(sample.open_nom)
-        for k in range(n_slots):
-            if math.isfinite(cl_arr[k]):
-                if not math.isfinite(op_arr[k]):
-                    op_arr[k] = last_p
-                last_p = float(cl_arr[k])
-            else:
-                op_arr[k] = last_p
-                cl_arr[k] = last_p
+    cl_ext = np.concatenate([anchors, cl_mat], axis=1)
+    valid_ext = np.isfinite(cl_ext)
+    slot_idx = np.where(valid_ext, np.arange(n_slots + 1, dtype=np.int64)[None, :], 0)
+    ffill_idx = np.maximum.accumulate(slot_idx, axis=1)
+    cl_ffilled = np.take_along_axis(cl_ext, ffill_idx, axis=1)
 
-        num_open_curve += w_sh * op_arr
-        num_close_curve += w_sh * cl_arr
+    prev_last_p = cl_ffilled[:, :-1]
+    cl_final = cl_ffilled[:, 1:]
+    valid_cl = valid_ext[:, 1:]
+    op_final = np.where(valid_cl & np.isfinite(op_mat), op_mat, prev_last_p)
+
+    num_open_curve = weights @ op_final
+    num_close_curve = weights @ cl_final
 
     curve_open = prev_idx_nom * (num_open_curve / den_pre)
     curve_close = prev_idx_nom * (num_close_curve / den_pre)
